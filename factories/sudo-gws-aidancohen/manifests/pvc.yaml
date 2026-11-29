@@ -1,0 +1,15 @@
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: sudo-gws-aidancohen-data
+  namespace: default
+  labels:
+    app: sudo-gws-aidancohen
+    kind: google-workspace-mcp
+    google-account: aidancohen
+spec:
+  accessModes:
+    - ReadWriteOnce
+  resources:
+    requests:
+      storage: 1Gi
