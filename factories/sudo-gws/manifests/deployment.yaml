@@ -6,6 +6,7 @@ metadata:
   labels:
     app: sudo-gws
     kind: google-workspace-mcp
+    google-account: amcgmail
 spec:
   # Recreate, not RollingUpdate: hostNetwork + a fixed port (27462) means a
   # rolling update would try to bind the same node port from two pods at once.
@@ -21,6 +22,7 @@ spec:
       labels:
         app: sudo-gws
         kind: google-workspace-mcp
+        google-account: amcgmail
     spec:
       # hostNetwork: the pod shares the node's network namespace, so it is
       # reachable at a DETERMINISTIC node-localhost address (for the OAuth

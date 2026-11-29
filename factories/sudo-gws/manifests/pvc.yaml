@@ -6,6 +6,7 @@ metadata:
   labels:
     app: sudo-gws
     kind: google-workspace-mcp
+    google-account: amcgmail
 spec:
   accessModes:
     - ReadWriteOnce

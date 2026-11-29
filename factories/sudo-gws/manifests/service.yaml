@@ -6,11 +6,13 @@ metadata:
   labels:
     app: sudo-gws
     kind: google-workspace-mcp
+    google-account: amcgmail
 spec:
   type: ClusterIP
   selector:
     app: sudo-gws
     kind: google-workspace-mcp
+    google-account: amcgmail
   ports:
     # Stable service port 8000 -> the pod's deterministic hostNetwork port
     # (27462 = 8000 + cksum("gws") % 22000, the fleet's per-agent MCP_PORT
