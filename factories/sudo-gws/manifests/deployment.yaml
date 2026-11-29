@@ -40,6 +40,7 @@ spec:
             - "drive"
             - "docs"
             - "sheets"
+            - "calendar"
             # Slides is out of scope: the drive service's "import Office files"
             # also registers import_to_google_slides (converts .pptx -> Slides),
             # so block that one tool to keep the surface to Drive/Docs/Sheets.
@@ -63,7 +64,7 @@ spec:
                   key: client-secret
             # ── Single-user identity ────────────────────────────────────────
             - name: USER_GOOGLE_EMAIL
-              value: "operator@example.com"
+              value: "aidanmcohen@gmail.com"
             # ── OAuth redirect (loopback on the operator's Mac) ───
             # The consent browser runs on the operator's Mac. The registered
             # redirect URI is a loopback address ON THE MAC (127.0.0.1:8747),
