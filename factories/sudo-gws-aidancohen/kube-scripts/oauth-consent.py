@@ -36,7 +36,7 @@ from http.server import BaseHTTPRequestHandler, HTTPServer
 POD_HOST = "192.168.5.15"   # lima k3s host LAN IP (the pod is hostNetwork)
 POD_PORT = 21871            # sudo-gws MCP port (8000 + cksum("gws") % 22000)
 REDIRECT_HOST = "127.0.0.1"
-REDIRECT_PORT = 8748        # loopback port on THIS Mac (must match the GCP URI)
+REDIRECT_PORT = 8747        # loopback port on THIS Mac (must match the GCP URI)
 MCP_PATH = "/mcp"
 
 REDIRECT_URI = f"http://{REDIRECT_HOST}:{REDIRECT_PORT}/oauth2callback"
