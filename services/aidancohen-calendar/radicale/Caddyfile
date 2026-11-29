@@ -1,0 +1,5 @@
+cal.aidancohen.com {
+	redir /.well-known/caldav / 301
+	redir /.well-known/carddav / 301
+	reverse_proxy radicale:5232
+}

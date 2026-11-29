@@ -946,6 +946,7 @@ PYEOF' || true
     "mods/regulations-mcp|npm:@letta-ai/regulations-mcp@0.1.0"
     "mods/statutes-mcp|npm:@letta-ai/statutes-mcp@0.1.0"
     "mods/dictation|npm:@letta-ai/dictation@0.1.0"
+    "mods/aidancohen-calendar|npm:@letta-ai/aidancohen-calendar@0.1.0"
   )
 
   LETTA_JS="/usr/local/lib/node_modules/@letta-ai/letta-code/letta.js"
