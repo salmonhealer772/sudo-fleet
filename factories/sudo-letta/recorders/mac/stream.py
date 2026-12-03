@@ -29,6 +29,11 @@ v3 (2026-12-03):
     its full done-timeout and then SIGKILLed the recorder, losing the trailing
     utterance. EOF with no audio yet inside EOF_START_GRACE_S is still ignored,
     so a dead-on-arrival stdin (cron, /dev/null) cannot insta-stop a session.
+  * EOF only counts when fd 0 is a pipe or socket — the channel the client
+    actually opened. /dev/null, a tty, a regular file and an already-closed fd
+    are never a stop (see stdin_is_pipe), which is a TYPE test rather than the
+    old timing/audio heuristic: with --file the audio arrives instantly, so
+    `stream.py --file x.wav < /dev/null` used to stop 0.1s in.
 
 v2 (2026-12-02):
   * every failure is caught and logged to ears/logs/stream.log (rotating)
@@ -41,10 +46,13 @@ v2 (2026-12-02):
   * ffmpeg's stderr is captured, so a mic-permission failure is reported, not silent
 
 Stopping: SIGTERM/SIGINT/SIGHUP finalize the transcript and exit, and so does a
-`stop` line on stdin and EOF on stdin (recorder contract §5). EOF within
-EOF_START_GRACE_S of startup with no audio yet is ignored: a dead-on-arrival
+`stop` line on stdin and EOF on a PIPED stdin (recorder contract §5). EOF counts
+only when fd 0 is a pipe/socket the client opened; on /dev/null, a tty or a
+closed fd it means nothing and is ignored. EOF on a pipe within
+EOF_START_GRACE_S of startup with no audio yet is ignored too: a dead-on-arrival
 stdin is not the operator saying stop.
 """
+import getpass
 import io
 import json
 import logging
@@ -52,6 +60,7 @@ import logging.handlers
 import os
 import re
 import signal
+import stat
 import struct
 import subprocess
 import sys
@@ -72,7 +81,14 @@ KEEP_TRANSCRIPTS = 100
 
 BPS = 32000  # bytes/sec: 16000 Hz * 1 ch * 2 bytes
 WHISPER = "http://127.0.0.1:8080/v1/audio/transcriptions"
-WHISPER_LAUNCHD_LABEL = "com.aidan.whisper-server"
+# launchd label of the whisper server restart_whisper() kicks. It is
+# MACHINE-specific, and this file is the canonical copy shipped in a public
+# repo, so the name is derived from the login user (com.<user>.whisper-server)
+# instead of being baked in — a hardcoded person's label here would put a user
+# name in the repository. Override with EARS_WHISPER_LABEL when the server's
+# label does not follow that convention.
+WHISPER_LAUNCHD_LABEL = (os.environ.get("EARS_WHISPER_LABEL")
+                         or "com.%s.whisper-server" % getpass.getuser())
 PIDFILE = "/tmp/ears-live.pids"
 
 REFRESH = 1.5
@@ -97,6 +113,43 @@ ORPHAN_GRACE_S = 120.0
 # window, EOF with no audio yet is logged and ignored. Once audio has arrived,
 # EOF stops immediately — that is the operator finishing.
 EOF_START_GRACE_S = 2.0
+
+
+def stdin_is_pipe():
+    """True only when fd 0 is a pipe or socket — the channel the CLIENT opened.
+
+    Shape A spawns the recorder with a PIPE; shape B goes through ssh, whose
+    stdin is a pipe as well. Those are the only invocations where closing stdin
+    means "the operator is done". /dev/null, a TTY, a regular file and an
+    already-closed fd are NOT that channel: EOF on them carries no meaning, and
+    treating it as a stop would end a session the instant it began
+    (`stream.py --file x.wav < /dev/null` must still play the whole file).
+    A type check is the only reliable test here — timing cannot tell a
+    dead-on-arrival /dev/null from a client that hung up after a short session,
+    and the audio heuristic is useless for --file, where audio is instant.
+    """
+    try:
+        mode = os.fstat(sys.stdin.fileno()).st_mode
+    except (OSError, ValueError, AttributeError):
+        return False
+    return stat.S_ISFIFO(mode) or stat.S_ISSOCK(mode)
+
+
+def _stdin_kind():
+    """Short name for fd 0's type — for the log line only, never the protocol."""
+    try:
+        mode = os.fstat(sys.stdin.fileno()).st_mode
+    except (OSError, ValueError, AttributeError):
+        return "absent"
+    if stat.S_ISFIFO(mode):
+        return "a pipe"
+    if stat.S_ISSOCK(mode):
+        return "a socket"
+    if stat.S_ISCHR(mode):
+        return "a tty" if os.isatty(0) else "a character device (/dev/null)"
+    if stat.S_ISREG(mode):
+        return "a regular file"
+    return "not a pipe"
 
 log = logging.getLogger("ears.stream")
 _stdout_broken = False
@@ -739,14 +792,21 @@ def record():
             # mid-write, a `sh -c "ssh …"` wrapper whose stdin chain broke).
             # The recorder contract (§5) requires EOF to stop us: without this
             # the client waits out its whole done-timeout and then SIGKILLs us,
-            # losing the trailing utterance. Only a REAL EOF reaches this
-            # point — /dev/null and an immediately-closed stdin yield it at
-            # once, so startup grace below keeps that from insta-stopping a
-            # session the operator just began.
+            # losing the trailing utterance.
+            #
+            # But only a PIPE can carry that meaning. /dev/null, a closed fd, a
+            # TTY or a regular file all sit at EOF from the first instant, and
+            # stopping on those would end a session the operator just began —
+            # so the channel is checked by TYPE, not by any timing heuristic
+            # (`--file … < /dev/null` has audio immediately and must still run).
+            if not stdin_is_pipe():
+                log.info("stdin is not a pipe (fd 0 is %s) — EOF is not a stop",
+                         _stdin_kind())
+                return
             waited = time.time() - start_t
             if not got_audio[0] and waited < EOF_START_GRACE_S:
-                # stdin was dead on arrival (cron, /dev/null, an ssh that got
-                # EOF before audio): that is NOT the operator saying stop.
+                # The pipe was dead on arrival (cron, an ssh that got EOF
+                # before the mic opened): that is NOT the operator saying stop.
                 log.info("stdin closed %.2fs after start (no audio yet) — not treating as stop",
                          waited)
                 return

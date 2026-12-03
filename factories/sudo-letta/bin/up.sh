@@ -1049,20 +1049,39 @@ PYEOF' || true
   # never added to the Deployment env (the pod has no use for it).
   _dkey_src=$(grep '^DICTATION_SSH_KEY_SRC=' "$ENV_FILE" 2>/dev/null | cut -d'=' -f2- | head -1 || true)
   _dkey_dst=$(grep '^DICTATION_SSH_KEY=' "$ENV_FILE" 2>/dev/null | cut -d'=' -f2- | head -1 || true)
-  if [[ -n "$_dkey_dst" && -n "$_dkey_src" && -f "$_dkey_src" ]]; then
-    _dkey_tmp="$(mktemp -d)"
-    cp "${_dkey_src}" "${_dkey_tmp}/key"
-    chmod 600 "${_dkey_tmp}/key"
+  # `~` in SRC means the user running this deploy (the key is on this host); `~`
+  # in DST means the pod's HOME, which the manifest above pins to /home/node.
+  [[ "$_dkey_src" == '~/'* ]] && _dkey_src="$HOME/${_dkey_src#'~/'}"
+  [[ "$_dkey_dst" == '~/'* ]] && _dkey_dst="/home/node/${_dkey_dst#'~/'}"
+  if [[ -n "$_dkey_src" && -z "$_dkey_dst" ]]; then
+    echo "⚠ DICTATION_SSH_KEY_SRC is set but DICTATION_SSH_KEY is not — there is no pod path to install the key at, so ssh dictation will fail publickey" >&2
+  elif [[ -n "$_dkey_src" && ! -f "$_dkey_src" ]]; then
+    echo "⚠ DICTATION_SSH_KEY_SRC does not name a readable file on this host — dictation ssh key NOT installed; /listen will report the failure instead of running keyless" >&2
+  elif [[ -n "$_dkey_dst" && -n "$_dkey_src" ]]; then
     _dkey_dir="$(dirname "${_dkey_dst}")"
-    if kubectl exec "${POD}" -- sh -c "mkdir -p '${_dkey_dir}' && chmod 700 '${_dkey_dir}'" 2>/dev/null \
-       && kubectl cp "${_dkey_tmp}/key" "${POD}:${_dkey_dst}.new" >/dev/null 2>&1 \
-       && kubectl exec "${POD}" -- sh -c "mv '${_dkey_dst}.new' '${_dkey_dst}' && chmod 600 '${_dkey_dst}' && chown -R node:node '${_dkey_dir}'" 2>/dev/null; then
-      echo "→ dictation ssh key installed in the pod at ${_dkey_dst} (contents not shown)"
+    # Idempotent: a key already in the pod with the right owner and mode is
+    # reused, never re-copied — a redeploy must not rewrite a secret that is
+    # already correct (and a recreated pod gets the same bytes from the host
+    # anyway). `stat` only: the key's CONTENT is never read back out of the pod.
+    _dkey_now=$(kubectl exec "${POD}" -- sh -c "stat -c '%a %U' '${_dkey_dst}' 2>/dev/null" 2>/dev/null || true)
+    if [[ "$_dkey_now" == "600 node" ]]; then
+      kubectl exec "${POD}" -- sh -c "mkdir -p '${_dkey_dir}' && chmod 700 '${_dkey_dir}'" 2>/dev/null || true
+      echo "→ dictation ssh key already in the pod at ${_dkey_dst} (mode 600, owner node — unchanged)"
     else
-      echo "⚠ could not install the dictation ssh key at ${_dkey_dst} — /listen will fail until the key is present" >&2
+      _dkey_tmp="$(mktemp -d)"
+      cp "${_dkey_src}" "${_dkey_tmp}/key"
+      chmod 600 "${_dkey_tmp}/key"
+      if kubectl exec "${POD}" -- sh -c "mkdir -p '${_dkey_dir}' && chmod 700 '${_dkey_dir}'" 2>/dev/null \
+         && kubectl cp "${_dkey_tmp}/key" "${POD}:${_dkey_dst}.new" >/dev/null 2>&1 \
+         && kubectl exec "${POD}" -- sh -c "mv '${_dkey_dst}.new' '${_dkey_dst}' && chmod 600 '${_dkey_dst}' && chown -R node:node '${_dkey_dir}'" 2>/dev/null; then
+        echo "→ dictation ssh key installed in the pod at ${_dkey_dst} (contents not shown)"
+      else
+        echo "⚠ could not install the dictation ssh key at ${_dkey_dst} — /listen will fail until the key is present" >&2
+      fi
+      rm -rf "${_dkey_tmp}"
+      unset _dkey_tmp
     fi
-    rm -rf "${_dkey_tmp}"
-    unset _dkey_tmp _dkey_dir
+    unset _dkey_now _dkey_dir
   fi
   unset _dkey_src _dkey_dst
 
