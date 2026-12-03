@@ -44,7 +44,8 @@ can run without them. Each is a self-contained capability.
 
 | Path | Kind | What it is |
 |---|---|---|
-| `factories/sudo-letta/mods/dictation/` | optional tooling | `/listen` and `/done`: dictate speech into an agent's composer from a microphone on another machine over SSH. Adds no tools the model can call. |
+| `factories/sudo-letta/mods/dictation/` | optional tooling | `/listen` and `/done`: dictate speech into an agent's composer from a microphone on another machine over SSH. Adds no tools the model can call. The mod is a thin client — it ships **no** recorder. |
+| `factories/sudo-letta/recorders/mac/` | optional tooling | The reference recorder for the dictation mod (`stream.py` + `stop.sh`) and what the Mac needs. Other hosts speak the same JSON protocol; see the contract doc. |
 | `factories/sudo-letta/mods/google-workspace/` | optional tooling | The Google Workspace MCP service (Drive, Docs, Sheets). Requires the operator to complete an OAuth consent once. |
 | `factories/sudo-gws/` | optional tooling | The deployment side of the Google Workspace MCP service. |
 | `factories/sudo-letta/mods/regulations-mcp/`, `statutes-mcp/` | optional tooling | MCP clients for the federal regulations and statutes services. |

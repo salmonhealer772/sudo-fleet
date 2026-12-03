@@ -119,8 +119,10 @@ store — `MEMORY.md` and `USER.md`, written by the model itself inside a
     │   ├── sudo-agent/ ······· the engineer factory
     │   │   └── comm/ ········· the three tools every agent gets
     │   ├── sudo-letta/ ······· the planner factory
-    │   │   └── mods/ ········· optional extras: dictation, google,
-    │   │                        regulations, statutes
+    │   │   ├── mods/ ········· optional extras: dictation, google,
+    │   │   │                    regulations, statutes
+    │   │   └── recorders/ ···· reference recorders for the dictation mod
+    │   │                        (mac/) — the mod itself ships none
     │   └── mac/ ·············· optional Mac helpers — not needed on a server
     │
     ├── docs/ ················· see the index below
