@@ -210,10 +210,24 @@ process group. The operator sees a long stall and a transcript missing its last
 utterance, with **no error message**: nothing in the protocol says the recorder
 misbehaved, because from the mod's side a recorder that never confirms is
 indistinguishable from one that is slow. Treat EOF as a stop and this class of
-failure disappears. If you are stopped by having your stdin closed, you have no way to
+failure disappears.
+
+If you are stopped by having your stdin closed, you have no way to
 print anything further — so also **trap `SIGTERM`** and, if you are mid-utterance,
 flush and print `done` before exiting. A recorder that ignores both signals and
 blocks forever is killed, and its unflushed words are lost.
+
+**A stdin that is dead on arrival is not a stop.** The EOF that means stop is the
+one on the pipe the mod opened for the session and closed at `/done`. Some
+launchers hand a recorder a stdin that is already at EOF before the operator has
+said anything — `/dev/null` under cron, a supervisor that closes stdin at start,
+a broken `sh -c "ssh …"` chain. Treating *that* as a stop makes `/listen` die the
+instant it starts (reported as `exited immediately`), and no words are ever
+captured. So distinguish the two: EOF on a live session is the operator
+finishing; EOF before the session is up, with no audio yet, is not. A short
+startup grace window is the usual way to tell them apart — the repo's own
+recorder (`factories/sudo-letta/recorders/mac/stream.py`) ignores an EOF in the
+first 2 s while no audio has arrived.
 
 Two related timings:
 

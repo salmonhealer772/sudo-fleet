@@ -292,6 +292,7 @@ await check("stop via EOF: recorder that only stops when its stdin closes", asyn
   const recorder = recorderScript(`
 ${emit({ type: "final", text: "spoken before the pipe closed" })}
 while read -r _line; do :; done   # ignore every line, including "stop"
+${emit({ type: "partial", text: "spoken right" })}
 ${emit({ type: "final", text: "spoken right before EOF" })}
 ${emit({ type: "done" })}
 exit 0

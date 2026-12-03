@@ -161,9 +161,10 @@ docker run --rm -v /opt/0-0/sudo-fleet/factories/sudo-letta/mods/dictation:/mod 
   -w /mod node:22-alpine node test/selftest.mjs
 ```
 
-Expect `19/19 checks passed`. It covers the no-time-limit property, the
+Expect `20/20 checks passed`. It covers the no-time-limit property, the
 double-`/listen` refusal, a failing stop command, a recorder that ignores
-stop, and the exact paste bytes delivered.
+stop, a recorder that stops only on EOF (never on the `stop` line), and the
+exact paste bytes delivered.
 
 **c) The real microphone.** `/listen`, speak, `/done`. Watch the panel: it must
 update on every `partial`, not once at the end (if it only appears at the end,
