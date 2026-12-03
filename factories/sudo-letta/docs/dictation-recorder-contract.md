@@ -199,7 +199,18 @@ Then:
 
 **What a recorder must implement:** treat either the line `stop` on stdin **or**
 EOF on stdin as "stop now, flush the last utterance as a `final`, print `done`,
-exit 0". If you are stopped by having your stdin closed, you have no way to
+exit 0".
+
+**Why this matters in practice.** A recorder that honours the `stop` line but
+ignores EOF looks fine while a stop command is configured, and fails the moment
+it is not. `/done` writes `stop\n`, closes stdin, and then waits for `done`
+(20 s). The recorder never sees the line it was waiting for — EOF is all it
+gets — so it keeps recording, the wait expires, and the mod terminates the
+process group. The operator sees a long stall and a transcript missing its last
+utterance, with **no error message**: nothing in the protocol says the recorder
+misbehaved, because from the mod's side a recorder that never confirms is
+indistinguishable from one that is slow. Treat EOF as a stop and this class of
+failure disappears. If you are stopped by having your stdin closed, you have no way to
 print anything further — so also **trap `SIGTERM`** and, if you are mid-utterance,
 flush and print `done` before exiting. A recorder that ignores both signals and
 blocks forever is killed, and its unflushed words are lost.
@@ -359,6 +370,8 @@ A recorder is conformant when all of these hold:
 - [ ] a settled utterance is never repeated in a later `partial`.
 - [ ] `done` is emitted exactly once, as the last line, before a `0` exit.
 - [ ] the line `stop` on stdin **and** EOF on stdin both stop it cleanly.
+      (EOF on a pipe the client opened is a stop; an absent or `/dev/null`
+      stdin at startup is not — see §5 on tolerating a dead-on-arrival stdin.)
 - [ ] `SIGTERM` flushes the current utterance and prints `done`.
 - [ ] no maximum duration, no truncation timer, no wall clock.
 - [ ] failures produce an `error` line (and/or a non-zero exit), never silence.

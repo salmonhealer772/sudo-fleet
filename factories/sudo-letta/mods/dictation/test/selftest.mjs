@@ -282,6 +282,38 @@ done
   assert.equal(done.success, true);
 });
 
+await check("stop via EOF: recorder that only stops when its stdin closes", async () => {
+  // The recorder contract (§5) says EOF on stdin must stop a recorder, not only
+  // the literal `stop` line. A recorder that ignores EOF makes /done wait out
+  // its whole done-timeout and then SIGKILL it, losing the trailing utterance.
+  // This case is the regression test for that: the fake recorder ignores the
+  // word "stop" entirely and stops ONLY when `read` returns non-zero (EOF).
+  clearDictationEnv();
+  const recorder = recorderScript(`
+${emit({ type: "final", text: "spoken before the pipe closed" })}
+while read -r _line; do :; done   # ignore every line, including "stop"
+${emit({ type: "final", text: "spoken right before EOF" })}
+${emit({ type: "done" })}
+exit 0
+`);
+  process.env.DICTATION_CMD = recorder;
+  const { letta, commands } = fakeLetta();
+  activate(letta);
+
+  await commands.get("listen").run({});
+  await sleep(250);
+  const done = await commands.get("done").run({});
+
+  assert.equal(done.success, true, "an EOF-only recorder is a clean stop");
+  assert.match(done.output, /spoken before the pipe closed/);
+  assert.match(done.output, /spoken right before EOF/, "the trailing utterance survived EOF");
+  assert.doesNotMatch(
+    done.output,
+    /did not confirm shutdown/,
+    "no timeout warning: the recorder confirmed via done after EOF",
+  );
+});
+
 await check("recorder that never confirms: says so plainly, kills it, keeps text", async () => {
   clearDictationEnv();
   const recorder = recorderScript(`

@@ -99,41 +99,47 @@ permissions — a host path means nothing there.
 
 ## Step 3 — put the values in the pod's environment
 
-This is the part that has no durable home yet. Two routes:
-
-**Temporary (verification only):**
-
-```bash
-kubectl set env deploy/<deploy> \
-  DICTATION_HOST='aidan@192.0.2.2' \
-  DICTATION_SSH_KEY='/home/node/.ssh/id_ed25519_mac' \
-  DICTATION_REMOTE_CMD='/usr/local/bin/dictate --whisper http://10.0.0.5:8080 --json-lines' \
-  DICTATION_REMOTE_STOP_CMD='pkill -f /usr/local/bin/dictate || true'
-```
-
-**Durable:** the values must be emitted by the deployment generator, i.e. added
-to `ENV_YAML` in `factories/sudo-letta/bin/up.sh` (which `kubectl apply`s a
-regenerated Deployment every deploy — so anything set with `kubectl set env`
-disappears on the next deploy). `bin/up.sh` is **not** owned by this skill:
-raise it with the planner / the `up.sh` owner rather than editing it from here.
-The shape to add, next to the other optional keys:
+There is one durable home for these values: **`factories/sudo-letta/.sudo-letta/.env`**.
+`bin/up.sh` reads that file and emits every `DICTATION_*` variable into the
+generated Deployment, so a redeploy or a recreated pod re-applies them. Nothing
+of this needs a second, agent-scoped path.
 
 ```bash
-for _opt in DICTATION_HOST DICTATION_REMOTE_CMD DICTATION_REMOTE_STOP_CMD \
-            DICTATION_SSH_KEY DICTATION_SSH_PORT DICTATION_CMD \
-            DICTATION_STOP_CMD DICTATION_COMPOSER; do
-  _val=$(grep "^${_opt}=" "$ENV_FILE" 2>/dev/null | cut -d'=' -f2- | head -1 || true)
-  [[ -n "$_val" ]] && ENV_YAML+="
-        - name: ${_opt}
-          value: \"${_val}\""
-done
+# factories/sudo-letta/.sudo-letta/.env  (gitignored — never committed)
+DICTATION_HOST='user@mic-host'
+DICTATION_SSH_KEY='/home/node/.letta/ssh/mac_id_ed25519'
+DICTATION_REMOTE_CMD='/path/to/recorder --json-lines'
+DICTATION_REMOTE_STOP_CMD='/path/to/stop.sh'
+DICTATION_SSH_KEY_SRC='/root/keys/mac_id_ed25519'   # HOST path, see below
 ```
+
+`DICTATION_SSH_KEY` is a path **inside the pod**; a host path means nothing
+there. `DICTATION_SSH_KEY_SRC` is the host file that actually holds the private
+key — when both are set, `bin/up.sh` copies the key into the pod at
+`DICTATION_SSH_KEY` (mode 600, owned by `node`, in a mode-700 directory) after
+the pod starts. Without it, every fresh deploy or recreated pod comes up with no
+key and `/listen` fails with "exited immediately".
+
+`DICTATION_SSH_KEY_SRC` is deliberately **not** emitted into the Deployment:
+the pod has no use for a host path, and the key must never appear in a manifest.
+
+**Temporary overrides** (`kubectl set env deploy/<deploy> …`) are fine for a
+quick experiment and are **lost on the next deploy** — do not use them for a
+value you want to keep.
 
 Verify the value landed inside the pod, not just on the Deployment:
 
 ```bash
 kubectl exec <pod> -- printenv | grep DICTATION_
 ```
+
+## Where a recorder comes from
+
+The mod ships none. A reference recorder for macOS lives in
+`factories/sudo-letta/recorders/mac/` (`stream.py` + `stop.sh`) — copy those two
+files onto the Mac and point `DICTATION_REMOTE_CMD` at them. The protocol and the
+conformance checklist are in `factories/sudo-letta/docs/dictation-recorder-contract.md`;
+any program that speaks it works, on any host.
 
 ## Step 4 — prove it, in this order
 

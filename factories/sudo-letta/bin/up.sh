@@ -1030,6 +1030,42 @@ PYEOF' || true
     echo "⚠ no MemFS memory dir found (agent not created yet) — comm skills will land on the next deploy or the first --from-glimor fork" >&2
   fi
 
+  # Optional dictation ssh key: put the key the mod's `-i` will name INSIDE the pod.
+  # Without this every deploy needs a human to `kubectl cp` a private key into the
+  # agent, which is why dictation "works" only on agents someone hand-fixed and
+  # dies on every fresh deploy or recreated pod ("exited immediately").
+  #
+  # Two independent variables, both optional:
+  #   DICTATION_SSH_KEY      the path INSIDE the pod (what the mod passes to -i)
+  #   DICTATION_SSH_KEY_SRC  the path on THIS host holding the private key
+  # When only the first is set the deploy behaves exactly as before (it assumes a
+  # human put the file there). When both are set and the host file exists, it is
+  # copied in with mode 600 inside a mode-700 directory, owned by the agent user.
+  #
+  # The key is a SECRET: this function never echoes its contents, never writes it
+  # anywhere inside the repo, and the generated Deployment never contains it (the
+  # copy happens after the pod exists, into the pod's own volume).
+  # DICTATION_SSH_KEY_SRC is a HOST path, so it is read from .env here and is
+  # never added to the Deployment env (the pod has no use for it).
+  _dkey_src=$(grep '^DICTATION_SSH_KEY_SRC=' "$ENV_FILE" 2>/dev/null | cut -d'=' -f2- | head -1 || true)
+  _dkey_dst=$(grep '^DICTATION_SSH_KEY=' "$ENV_FILE" 2>/dev/null | cut -d'=' -f2- | head -1 || true)
+  if [[ -n "$_dkey_dst" && -n "$_dkey_src" && -f "$_dkey_src" ]]; then
+    _dkey_tmp="$(mktemp -d)"
+    cp "${_dkey_src}" "${_dkey_tmp}/key"
+    chmod 600 "${_dkey_tmp}/key"
+    _dkey_dir="$(dirname "${_dkey_dst}")"
+    if kubectl exec "${POD}" -- sh -c "mkdir -p '${_dkey_dir}' && chmod 700 '${_dkey_dir}'" 2>/dev/null \
+       && kubectl cp "${_dkey_tmp}/key" "${POD}:${_dkey_dst}.new" >/dev/null 2>&1 \
+       && kubectl exec "${POD}" -- sh -c "mv '${_dkey_dst}.new' '${_dkey_dst}' && chmod 600 '${_dkey_dst}' && chown -R node:node '${_dkey_dir}'" 2>/dev/null; then
+      echo "→ dictation ssh key installed in the pod at ${_dkey_dst} (contents not shown)"
+    else
+      echo "⚠ could not install the dictation ssh key at ${_dkey_dst} — /listen will fail until the key is present" >&2
+    fi
+    rm -rf "${_dkey_tmp}"
+    unset _dkey_tmp _dkey_dir
+  fi
+  unset _dkey_src _dkey_dst
+
   # Fleet-comm awareness: the shared persona snippet, applied as a
   # factory-managed block (fixed BEGIN/END markers) to the agent's
   # system/persona.md on EVERY deploy — the SAME snippet (byte-identical) the

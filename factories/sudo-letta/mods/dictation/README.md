@@ -170,8 +170,11 @@ and then we ship.
    failing stop command is reported to the operator, never swallowed. It gets 8
    seconds.
 2. Otherwise the mod writes one line, `stop\n`, to the recorder's stdin and
-   closes it. Your recorder should treat either EOF on stdin or the line `stop`
-   as "stop now, flush the last utterance, print `done`, exit 0".
+   closes it. Your recorder **must** treat either the line `stop` **or** EOF on
+   stdin as "stop now, flush the last utterance, print `done`, exit 0". A
+   recorder that ignores EOF costs the operator a 20 s stall and the last
+   utterance: `/done` waits out its whole `done` timeout and then kills the
+   process group, with no error to explain it.
 
 Then the mod waits for your `done` line (20s, inside a 25s overall budget —
 the environment kills any command at 30s). If `done` never arrives it says so
@@ -198,7 +201,7 @@ export DICTATION_STOP_CMD='/opt/recorder/stop.sh'
 ### A Mac on the LAN, dictating into an agent on the linux host
 
 ```bash
-export DICTATION_HOST='aidan@192.0.2.2'
+export DICTATION_HOST='user@192.0.2.2'
 export DICTATION_SSH_KEY="$HOME/.ssh/id_ed25519_mac"
 export DICTATION_REMOTE_CMD='/usr/local/bin/dictate --whisper http://10.0.0.5:8080 --json-lines'
 export DICTATION_REMOTE_STOP_CMD='pkill -f /usr/local/bin/dictate || true'
