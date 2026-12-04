@@ -401,3 +401,45 @@ A recorder is conformant when all of these hold:
   `factories/sudo-letta/bin/up.sh` `COMM_MODS`
   (`"mods/dictation|npm:@letta-ai/dictation@0.1.0"`) together, or deploys either
   skip the install or abort on the version check.
+
+## 13. What a failed /done reports
+
+`/done` reports **one root cause per failure**, not a list of symptoms. If the
+mic host cannot be reached, `/listen` starts (the ssh has not failed yet) and
+`/done` answers with a single line naming the dead link and ssh's own reason:
+
+```
+✗ the mic host was unreachable, so dictation never started and there was nothing to stop.
+  ssh: connect to host <mic-host> port 22: Connection timed out.
+  Check that the mic machine is awake, on the same network, and has Remote Login enabled.
+```
+
+It does **not** say "the recorder produced no speech" (nothing could be heard)
+and it does not say "the last words may be missing" (there were none). Two exit
+codes — the stop command's and the recorder's — are the same event and are
+folded into that one line.
+
+### Where a failed dictation is logged
+
+Every `/done` writes its outcome to the CLI's diagnostics report
+(`$LETTA_HOME/mods/diagnostics/latest.json`), at `level: "warn"` when the
+dictation failed:
+
+```
+dictation finished: 0 segment(s), 0 char(s), composer=not inserted, success=false, notes=✗ the mic host was unreachable, …
+```
+
+A `/listen` whose recorder dies on startup is logged the same way
+(`dictation failed: ssh <host> exited immediately: …`), so a dictation that never
+reached the chat can be found after the panel has closed.
+
+### Checking the mic host
+
+```
+ssh -o BatchMode=yes -o ConnectTimeout=6 -i <key> <user>@<mic-host> 'echo ok'
+```
+
+No output and exit 255 means the same thing `/done` will now tell you: the
+agent's network cannot reach that host. That is a machine/network question
+(is it awake, is it on that network, is Remote Login enabled), not a dictation
+setting.
