@@ -9,6 +9,24 @@
 // operator talks; the only timers are shutdown watchdogs.
 //
 // ---------------------------------------------------------------------------
+// Why a failed teardown is reported as ONE cause, not a list of symptoms
+// ---------------------------------------------------------------------------
+// The mic link dies in two ways and both used to read like two unrelated bugs:
+//
+//   - the remote stop cannot reach the host, so it times out and is SIGKILLed;
+//   - the recorder (an ssh that never got a session) exits 255.
+//
+// They are the same event. /done now looks at the stop's exit code, the stop's
+// stderr, and the recorder's stderr together, and says "the mic host was
+// unreachable" once — quoting ssh's own reason — instead of "timed out" +
+// "code 255" and the false comfort of "the recorder produced no speech".
+//
+// The outcome of every /done is also reported to letta.diagnostics (with
+// level "warn" on failure), so a dictation that never reached the chat can be
+// found afterwards in the CLI's diagnostic report instead of living only in a
+// panel that has already closed.
+
+// ---------------------------------------------------------------------------
 // Why /done does not return { type: "prompt" }
 // ---------------------------------------------------------------------------
 // `prompt` calls handleIncomingMessage, i.e. it SENDS to the agent. /done must
@@ -409,6 +427,11 @@ function startRecorder(s, spec) {
     if (buffer.trim()) handleLine(s, buffer);
     buffer = "";
     s.exited = { code, signal };
+    // Keep ssh's own complaint. In the ssh shape, `code 255` is ssh failing to
+    // reach the mic box — and ssh's reason ("Connection timed out", "Permission
+    // denied (publickey)") is the entire diagnosis. Without it the operator gets
+    // a bare number.
+    if (stderrBuffer.trim()) s.lastError = stderrBuffer.trim().slice(-1000);
     if (s.phase === "recording") {
       // Died on its own: keep the transcript, say so, and leave it for /done.
       s.phase = "ended";
@@ -478,6 +501,7 @@ function runStopCommand(s, budgetMs) {
         ok: false,
         describe: `timed out after ${Math.round(budgetMs / 1000)}s`,
         detail: stderr.trim() || stdout.trim(),
+        timedOut: true,
       });
     }, Math.max(500, budgetMs));
     s.timers.add(timer);
@@ -491,9 +515,122 @@ function runStopCommand(s, budgetMs) {
         ok: code === 0,
         describe: signal ? `killed by ${signal}` : `exit ${code}`,
         detail,
+        code: typeof code === "number" ? code : null,
+        signal: signal || null,
       });
     });
   });
+}
+
+// ssh's own exit code for "I never got a session" (bad host, timeout, refused,
+// auth failure). It says nothing about the stop command on the far end — the
+// far end was never reached.
+const SSH_EXIT_NO_SESSION = 255;
+
+/**
+ * Build the /done notes from what the stop command and the recorder actually
+ * did. The point is that a teardown failure names its ROOT CAUSE rather than
+ * listing symptoms: an unreachable mic box is one line, followed by the
+ * recorder error (which is ssh's own reason), not a bare "code 255" the
+ * operator has to decode.
+ */
+function describeStopOutcome(stopResult, first, lastError, exited) {
+  const notes = [];
+  const stop = stopResult || { ok: true, skipped: true };
+  const reason = String(lastError || "").trim();
+
+  // The recorder's own death already explains everything, when it is ssh
+  // failing to reach the host: "ssh: connect to host …: Connection timed out".
+  const recorderCouldNotReachMic = /^ssh: /m.test(reason) || /code 255/.test(reason);
+  const stopCouldNotReachMic =
+    !stop.ok && (stop.code === SSH_EXIT_NO_SESSION || /^ssh: /m.test(stop.detail || ""));
+
+  // The recorder died, and did so because ssh could not get a session. Every
+  // other symptom below (stop timed out, "code 255") is downstream of that one
+  // fact, so it is reported once and the rest are folded in.
+  //
+  // The ssh reason may arrive on two different paths, and they are not fast:
+  // the stop's own stderr (immediate), or the recorder's stderr — `ssh: connect
+  // …` and only later exit 255. A recorder still hanging on a socket that
+  // cannot time out is the common failure, so the reason alone is enough.
+  const deadLink =
+    stopCouldNotReachMic ||
+    /^ssh: /m.test(reason) ||
+    (recorderCouldNotReachMic && first.kind === "exit" && first.code === SSH_EXIT_NO_SESSION);
+
+  if (deadLink) {
+    const sshReason =
+      (/^ssh: .*/m.exec(stop.detail || "") || /^ssh: .*/m.exec(reason) || [""])[0].trim();
+    notes.push({
+      fatal: true,
+      text:
+        `✗ the mic host was unreachable, so dictation never started and there was nothing to stop` +
+        (stop.ok ? "." : ` (the remote stop gave up after ${stop.describe}).`) +
+        (sshReason ? ` ${sshReason}.` : "") +
+        " Check that the mic machine is awake, on the same network, and has Remote Login enabled.",
+    });
+    return notes;
+  }
+
+  // A recorder that dies with ssh's "no session" code and no stop command to
+  // blame still has to say WHY. ssh writes its reason to stderr, which the
+  // recorder path keeps as lastError; without this the operator gets "code 255".
+  const recorderNeverConnected =
+    (first.kind === "exit" && first.code === SSH_EXIT_NO_SESSION) ||
+    (first.kind === "timeout" && exited && exited.code === SSH_EXIT_NO_SESSION &&
+      /^ssh: /m.test(reason));
+
+  if (recorderNeverConnected && !notes.some((n) => n.fatal)) {
+    notes.push({
+      fatal: true,
+      text: `✗ the mic link failed, so dictation never started: ${reason}. Check that the mic machine is awake, on the same network, and has Remote Login enabled.`,
+    });
+    return notes;
+  }
+
+  if (!stop.skipped && !stop.ok) {
+    const detail = stop.detail ? `: ${stop.detail}` : "";
+    notes.push({
+      fatal: true,
+      text: `⚠ stop command failed (${stop.describe})${detail}.`,
+    });
+  }
+
+  if (first.kind === "timeout") {
+    // "may be missing" is wrong when the recorder never reached the mic: there
+    // is nothing to miss. Distinguish silence from a dead link.
+    const neverConnected =
+      exited &&
+      exited.code === SSH_EXIT_NO_SESSION &&
+      (/^ssh: /m.test(reason) || stopCouldNotReachMic);
+    notes.push({
+      fatal: true,
+      text: neverConnected
+        ? `✗ the mic link failed before any audio reached the agent (the recorder could not connect)${
+            reason ? `: ${reason}` : ""
+          }.`
+        : `⚠ the recorder did not confirm shutdown within ${Math.round(
+            (first.waitedMs || 0) / 1000,
+          )}s and is being terminated — the last words may be missing.${
+            reason ? ` Last recorder error: ${reason}` : ""
+          }`,
+    });
+  } else if (first.kind === "exit" && !first.doneLine) {
+    if (first.code !== 0) {
+      notes.push({
+        fatal: true,
+        text:
+          `⚠ the recorder exited without a done line (${first.signal ? `signal ${first.signal}` : `code ${first.code}`})` +
+          (reason ? `: ${reason}` : "."),
+      });
+    } else {
+      notes.push({
+        fatal: false,
+        text: "• the recorder exited without a done line (exit 0) — using what it captured.",
+      });
+    }
+  }
+  return notes;
 }
 
 /** Chunk text so the composer keeps it inline (see PASTE_MAX_* above). */
@@ -639,7 +776,15 @@ function describeTranscript(s, delivered, notes) {
   const hardFailure = notes.some((n) => n.fatal);
 
   if (!text) {
-    lines.push("Nothing was captured. The recorder produced no speech.");
+    // "no speech" is a guess, and on a dead mic link it is the wrong guess: if
+    // ssh never reached the mic host, nothing was ever captured because
+    // nothing could be. Say which one it was.
+    const cause = notes.find((n) => n.fatal);
+    lines.push(
+      cause
+        ? "Nothing was captured — dictation failed before any audio reached the agent (see below)."
+        : "Nothing was captured. The recorder produced no speech.",
+    );
   } else if (delivered.ok) {
     lines.push("✓ inserted into your composer — edit it, then press Enter to send.");
   } else if (!delivered.silent) {
@@ -742,6 +887,7 @@ export default function activate(letta) {
               session = null;
               closePanel(current);
               clearTimers(current);
+              log(`dictation failed: ${config.display} exited immediately: ${detail}`, "warn");
               return output(
                 `The recorder exited immediately (${config.display}): ${detail}`,
                 false,
@@ -791,63 +937,47 @@ export default function activate(letta) {
           current.phase = "stopping";
           refreshPanel(current);
 
-          const notes = [];
-
-          // 1. Stop the recorder. Deterministic, and a failure is reported.
+          // 1. Stop the recorder. Deterministic, and a failure is reported —
+          //    but the wording is built later, together with the recorder's own
+          //    death, so an unreachable mic host reads as ONE root cause
+          //    instead of "stop timed out" + "code 255" (two symptoms of one
+          //    cause the operator then has to interpret).
+          let stopResult = null;
           if (current.config.stop) {
-            const result = await runStopCommand(
+            stopResult = await runStopCommand(
               current,
               Math.min(timings.stopCmdBudgetMs, Math.max(1000, remaining(deadline) - 5000)),
             );
-            if (!result.ok) {
-              notes.push({
-                fatal: true,
-                text: `⚠ stop command failed (${result.describe})${
-                  result.detail ? `: ${result.detail}` : ""
-                }`,
-              });
-            }
+            stopResult.file = current.config.stop.file;
           } else if (current.child && current.child.stdin && current.child.stdin.writable) {
             try {
               current.child.stdin.write("stop\n");
               current.child.stdin.end();
             } catch (error) {
-              notes.push({
-                fatal: true,
-                text: `⚠ could not signal the recorder to stop: ${
-                  error && error.message ? error.message : String(error)
-                }`,
-              });
+              stopResult = {
+                ok: false,
+                describe: "could not signal the recorder",
+                detail: error && error.message ? error.message : String(error),
+              };
             }
           }
 
           // 2. Wait for the recorder's OWN done line — not for a fixed delay —
-          //    so the last utterance is never truncated.
-          const waitMs = Math.max(1000, Math.min(timings.doneWaitMs, remaining(deadline)));
-          const first = await waitEvent(current, waitMs);
+          //    so the last utterance is never truncated. If the recorder is
+          //    already gone, there is nothing to wait for.
+          let first;
+          if (current.phase === "ended") {
+            first = { kind: "exit", ...current.exited };
+          } else {
+            const waitMs = Math.max(1000, Math.min(timings.doneWaitMs, remaining(deadline)));
+            first = await waitEvent(current, waitMs);
+            if (first.kind === "timeout") first.waitedMs = waitMs;
+          }
 
-          if (first.kind === "timeout") {
-            notes.push({
-              fatal: true,
-              text: `⚠ the recorder did not confirm shutdown within ${Math.round(
-                waitMs / 1000,
-              )}s and is being terminated — the last words may be missing.${
-                current.lastError ? ` Last recorder error: ${current.lastError}` : ""
-              }`,
-            });
-          } else if (first.kind === "exit" && !current.doneLine) {
-            if (first.code !== 0) {
-              notes.push({
-                fatal: true,
-                text: `⚠ the recorder exited without a done line (${first.signal ? `signal ${first.signal}` : `code ${first.code}`}).`,
-              });
-            } else {
-              notes.push({
-                fatal: false,
-                text: "• the recorder exited without a done line (exit 0) — using what it captured.",
-              });
-            }
-          } else if (first.kind === "done") {
+          const notes = describeStopOutcome(stopResult, first, current.lastError, current.exited);
+          current.stopOutcome = { stopResult, first };
+
+          if (first.kind === "done") {
             const grace = await waitEvent(
               current,
               Math.min(timings.exitGraceMs, Math.max(200, remaining(deadline))),
@@ -886,10 +1016,15 @@ export default function activate(letta) {
           const summary = describeTranscript(current, delivered, notes);
           session = null;
 
+          // Diagnostics are the only durable record of a dictation that never
+          // reaches the chat, so the line carries the outcome, not just the
+          // size: a failure has to be findable after the panel is gone.
           log(
             `dictation finished: ${current.segments.length} segment(s), ${transcript.length} char(s), composer=${
               delivered.ok ? "inserted" : "not inserted"
-            }`,
+            }, success=${summary.success}` +
+              (notes.length ? `, notes=${notes.map((n) => n.text.replace(/\s+/g, " ")).join(" | ")}` : ""),
+            summary.success ? "info" : "warn",
           );
           return output(summary.text, summary.success);
         },

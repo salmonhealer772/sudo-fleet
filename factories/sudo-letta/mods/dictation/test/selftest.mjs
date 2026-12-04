@@ -556,6 +556,85 @@ await check("chunkForPaste never exceeds the thresholds on ragged input", () => 
 });
 
 // ---------------------------------------------------------------------------
+// teardown failures must name their root cause
+// ---------------------------------------------------------------------------
+
+// A stand-in for `ssh`: the mic host is unreachable, so the stop never reaches
+// it and ssh exits 255 with ssh's own reason on stderr.
+function unreachableStop() {
+  const dir = mkdtempSync(join(tmpdir(), "dictation-selftest-ssh-"));
+  recorderDirs.push(dir);
+  const path = join(dir, "stop");
+  writeFileSync(
+    path,
+    `#!/bin/sh\necho "ssh: connect to host 203.0.113.9 port 22: Connection timed out" >&2\nexit 255\n`,
+    { mode: 0o755 },
+  );
+  return path;
+}
+
+await check("an unreachable mic host is ONE root-cause note, not 'timed out' + 'code 255'", async () => {
+  clearDictationEnv();
+  const stop = unreachableStop();
+  const recorder = recorderScript(`
+${emit({ type: "status", message: "starting" })}
+sleep 30
+`);
+  // Shape B, the real one: ssh to the mic host. Use ssh itself (with a
+  // one-shot bad host) so the recorder's stderr carries ssh's reason, the way
+  // it does in production.
+  process.env.DICTATION_HOST = "dictation-test@203.0.113.9";
+  process.env.DICTATION_REMOTE_CMD = "true";
+  process.env.DICTATION_SSH_KEY = "/dev/null";
+  process.env.DICTATION_REMOTE_STOP_CMD = stop;
+  const { letta, commands, diagnostics } = fakeLetta();
+  activate(letta);
+  const original = { ...__test.timings };
+  __test.setTimings({ stopCmdBudgetMs: 6000, doneWaitMs: 6000 });
+
+  await commands.get("listen").run({});
+  await sleep(300);
+  const done = await commands.get("done").run({});
+  __test.setTimings(original);
+
+  assert.equal(done.success, false, "a dead mic link is a failure");
+  assert.match(done.output, /mic host was unreachable/i, "names the root cause");
+  assert.match(done.output, /nothing to stop/i, "says the stop was moot, not a second problem");
+  assert.doesNotMatch(
+    done.output,
+    /stop command failed \(timed out[^)]*\)[^\n]*\n[^\n]*exited without a done line \(code 255\)/,
+    "the two symptoms of one cause must not both be reported",
+  );
+  assert.doesNotMatch(done.output, /produced no speech/, "a dead link is not 'no speech'");
+  assert.match(done.output, /failed before any audio reached the agent/);
+  const logged = diagnostics.map((d) => d.message).filter((m) => /dictation finished/.test(m));
+  assert.ok(logged.length >= 1, "the outcome is written to diagnostics");
+  assert.equal(logged[0].includes("success=false") || diagnostics.some((d) => /success=false/.test(d.message)), true);
+  assert.ok(diagnostics.some((d) => d.level === "warn"), "a failure is logged at warn level");
+});
+
+await check("ssh's own reason survives on the recorder: 'code 255' never stands alone", async () => {
+  clearDictationEnv();
+  process.env.DICTATION_HOST = "dictation-test@203.0.113.9";
+  process.env.DICTATION_REMOTE_CMD = "true";
+  process.env.DICTATION_SSH_KEY = "/dev/null";
+  delete process.env.DICTATION_REMOTE_STOP_CMD; // no stop command: the recorder's own death is all we have
+  const { letta, commands } = fakeLetta();
+  activate(letta);
+  const original = { ...__test.timings };
+  __test.setTimings({ doneWaitMs: 15000 });
+  await commands.get("listen").run({});
+  await sleep(300);
+  const done = await commands.get("done").run({});
+  __test.setTimings(original);
+  // The dead link must be named as such, with ssh's reason attached — never a
+  // bare exit code, and never "may be missing" for words that were never heard.
+  assert.match(done.output, /unreachable|mic link failed/i);
+  assert.match(done.output, /ssh: /, "ssh's reason is quoted, not just the exit code");
+  assert.doesNotMatch(done.output, /may be missing/);
+});
+
+// ---------------------------------------------------------------------------
 
 const failed = results.filter((entry) => !entry.ok);
 console.log(`\n${results.length - failed.length}/${results.length} checks passed`);
