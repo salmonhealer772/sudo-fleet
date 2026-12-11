@@ -131,6 +131,14 @@ QUEUE_MAX = 20000
 STATE_EVERY_SEC = 2.0
 MAX_PREVIEW = 160
 MAX_MESSAGE_ENTRIES = 400
+# stream.jsonl is append-only and was NEVER rotated: every agent accumulated
+# 0.8-1.5 GB of it. Beyond wasted disk (the host ran at 90%), the file made
+# every scan of the watch dir slow enough that gateway housekeeping stalled
+# for minutes at a time, and the TUI websocket gave up mid ``session.create``
+# -> the dispatch died with "Gateway connection failed; no local fallback"
+# while the pod looked perfectly healthy. Rotate at this many bytes, keeping
+# exactly one previous generation (stream.jsonl.1). 0 disables rotation.
+STREAM_MAX_BYTES = int(os.environ.get("SUDO_WATCH_STREAM_MAX_BYTES") or (256 * 1024 * 1024))
 
 # ── whole-runtime capture (the AMENDMENT: log == console level of detail) ──
 # ACTIVITY_EVERY_SEC is the never-silent contract: while a turn is in flight
@@ -212,6 +220,26 @@ def log_dir() -> str:
 
 def stream_path() -> str:
     return os.path.join(log_dir(), "stream.jsonl")
+
+
+def _rotate_stream_if_needed(path: str) -> bool:
+    """Rename stream.jsonl -> stream.jsonl.1 when it exceeds STREAM_MAX_BYTES.
+
+    Returns True when a rotation happened, so the caller reopens its handle.
+    One previous generation is kept: the sidecar already treats a shrunken
+    file as a rotation and restarts its cursor, so nothing downstream breaks.
+    """
+    if STREAM_MAX_BYTES <= 0:
+        return False
+    try:
+        if os.path.getsize(path) < STREAM_MAX_BYTES:
+            return False
+        os.replace(path, path + ".1")
+        return True
+    except FileNotFoundError:
+        return False
+    except Exception:
+        return False
 
 
 def state_path() -> str:
@@ -678,6 +706,12 @@ def _writer() -> None:
             if ev.get("event") == "input_context":
                 _materialize_context(ev)
             line = json.dumps(ev, ensure_ascii=False)
+            if fh is not None and _rotate_stream_if_needed(stream_path()):
+                try:
+                    fh.close()
+                except Exception:
+                    pass
+                fh = None
             if fh is None:
                 os.makedirs(log_dir(), exist_ok=True)
                 fh = open(stream_path(), "a", encoding="utf-8", errors="replace")

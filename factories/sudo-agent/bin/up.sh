@@ -999,6 +999,14 @@ $SEED_INITCONTAINERS
           value: "true"
         - name: MCP_PORT
           value: "$MCP_PORT"
+        # DeepSeek reasoning models pause mid-stream for minutes; the built-in
+        # 120s stream read timeout severs the socket before the first token and
+        # the turn dies with no reply (the "gateway connection failed" symptom).
+        # 1800s matches HERMES_API_TIMEOUT so the turn budget governs.
+        - name: HERMES_STREAM_READ_TIMEOUT
+          value: "1800"
+        - name: HERMES_STREAM_STALE_TIMEOUT
+          value: "1800"
         # Queue namespace for THIS agent's prompt queue in the SHARED Redis.
         # One Redis serves the whole fleet, so the prefix must be unique per
         # agent or two agents would steal each other's prompts.
