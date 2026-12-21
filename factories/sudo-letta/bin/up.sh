@@ -106,6 +106,23 @@ fi
 
 echo "→ sudo-$NAME starting up..."
 
+# Strip ONE layer of matching surrounding quotes ('…' or "…") from a .env
+# value. Operators write DICTATION_CMD='...' / DICTATION_SSH_KEY="..." by habit;
+# without this the quote becomes part of the value (a literal leading quote in
+# a command, or a pod path starting with '"' so the key is written elsewhere).
+# Only a matching pair is stripped; an apostrophe inside an unquoted value is
+# preserved. The YAML emitter still single-quotes and escapes the result.
+_unquote() {
+  local v="${1:-}"
+  if [[ ${#v} -ge 2 ]]; then
+    case "$v" in
+      \'*\') v="${v:1:${#v}-2}" ;;
+      \"*\") v="${v:1:${#v}-2}" ;;
+    esac
+  fi
+  printf '%s' "$v"
+}
+
 # ── Env vars ──
 if [[ -f "$ENV_FILE" ]] && [[ -r "$ENV_FILE" ]]; then
   # Read env file for API key and provider
@@ -248,7 +265,7 @@ _DICTATION_NAMES=""
 for _opt in DICTATION_CMD DICTATION_STOP_CMD \
             DICTATION_HOST DICTATION_REMOTE_CMD DICTATION_REMOTE_STOP_CMD \
             DICTATION_SSH_KEY DICTATION_SSH_PORT DICTATION_COMPOSER; do
-  _val=$(grep "^${_opt}=" "$ENV_FILE" 2>/dev/null | cut -d'=' -f2- | head -1 || true)
+  _val=$(_unquote "$(grep "^${_opt}=" "$ENV_FILE" 2>/dev/null | cut -d'=' -f2- | head -1 || true)")
   # unset / empty / whitespace-only -> omit the env var entirely (never a blank value)
   [[ -n "${_val//[[:space:]]/}" ]] || continue
   _esc=${_val//\'/\'\'}
@@ -344,9 +361,9 @@ fi
 #   DICTATION_SSH_KEY_SRC  host path of the private key file
 # No readable source (or no pod path) -> omit the Secret key and initContainer
 # entirely, so a deployment without dictation generates the same manifest.
-_dkey_dst=$(grep '^DICTATION_SSH_KEY=' "$ENV_FILE" 2>/dev/null | cut -d'=' -f2- | head -1 || true)
-_dkey_src=$(grep '^DICTATION_SSH_KEY_SRC=' "$ENV_FILE" 2>/dev/null | cut -d'=' -f2- | head -1 || true)
-_dictation_host=$(grep '^DICTATION_HOST=' "$ENV_FILE" 2>/dev/null | cut -d'=' -f2- | head -1 || true)
+_dkey_dst=$(_unquote "$(grep '^DICTATION_SSH_KEY=' "$ENV_FILE" 2>/dev/null | cut -d'=' -f2- | head -1 || true)")
+_dkey_src=$(_unquote "$(grep '^DICTATION_SSH_KEY_SRC=' "$ENV_FILE" 2>/dev/null | cut -d'=' -f2- | head -1 || true)")
+_dictation_host=$(_unquote "$(grep '^DICTATION_HOST=' "$ENV_FILE" 2>/dev/null | cut -d'=' -f2- | head -1 || true)")
 # `~` in SRC means the user running this deploy (the key is on this host); `~`
 # in DST means the pod's HOME, which the manifest above pins to /home/node.
 [[ "$_dkey_src" == '~/'* ]] && _dkey_src="$HOME/${_dkey_src#'~/'}"
