@@ -14,7 +14,7 @@ The normative interface between the `@letta-ai/dictation` mod and a **recorder**
 
 **Source of truth.** This document specifies the behaviour of the mod as
 implemented in `factories/sudo-letta/mods/dictation/mods/index.mjs` at package
-version **0.1.0** (letta-code `>=0.33.0`). The parser, the timings and the
+version **0.1.1** (letta-code `>=0.33.0`). The parser, the timings and the
 delivery rules below were read out of that file, not restated from prose. If the
 mod and this document ever disagree, the mod wins and this document is the bug.
 
@@ -296,7 +296,7 @@ thing you plug in. Node is guaranteed present: the letta CLI is a Node program.
 
 ```js
 #!/usr/bin/env node
-// Reference recorder for the dictation contract (mod 0.1.0).
+// Reference recorder for the dictation contract (mod 0.1.1).
 // Replace feed() with your ASR. Everything else is the contract.
 
 const emit = (obj) => process.stdout.write(JSON.stringify(obj) + "\n"); // one line, flushed
@@ -399,7 +399,7 @@ A recorder is conformant when all of these hold:
 - **New semantics for an existing type** — breaking. Bump the mod's version
   (`mods/dictation/package.json`) **and** the verify string in
   `factories/sudo-letta/bin/up.sh` `COMM_MODS`
-  (`"mods/dictation|npm:@letta-ai/dictation@0.1.0"`) together, or deploys either
+  (`"mods/dictation|npm:@letta-ai/dictation@0.1.1"`) together, or deploys either
   skip the install or abort on the version check.
 
 ## 13. What a failed /done reports
