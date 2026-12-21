@@ -117,6 +117,24 @@ last-resort kill signals the whole group (SIGTERM then SIGKILL), so an
 The disposer returned from `activate()` kills the recorder and the stop child,
 clears every timer, and closes the panel, so a mod reload leaks no processes.
 
+### ssh connect retry (shape B only)
+
+In the ssh shape a sleeping mic host surfaces as ssh exiting `255` with
+`Connection timed out` on stderr before anything is captured. While still in
+phase `recording`, with nothing captured and ssh's stderr naming a transport
+failure (`Connection timed out`, `Operation timed out`, `Connection refused`,
+`No route to host`, `Network is unreachable`, `Connection reset`), the mod
+retries the same ssh **connect** up to 3 attempts total, ~2.5 s apart, showing
+`🎙 connecting` and logging `connecting (attempt N/3)`. The attempt counter lives
+in the session; auth and host-key failures are not retried (they cannot be
+fixed by waiting), and once audio is flowing there is no retry timer and no
+attempt limit — a live recording is never retried or cut short. `/done` during
+the pause cancels the pending timer, spawns no further ssh, and reports the
+dead link; after the last attempt the failure is reported exactly once, in the
+single root-cause wording (§13 of `factories/sudo-letta/docs/dictation-recorder-contract.md`).
+Both values are exposed on `__test.setTimings({ connectAttempts, connectRetryDelayMs })`
+so the self-test can shorten them.
+
 ## Panel
 
 When `ui.panels` is available the mod opens one panel (id `dictation`, order 60,
@@ -128,6 +146,10 @@ simply skipped and everything still works through command output.
 ## Failure behaviour
 
 - recorder cannot start → `/listen` reports it and leaves no session behind.
+- ssh cannot connect (shape B) → up to 3 connect attempts, ~2.5 s apart, while
+  the panel reads `🎙 connecting`; if all fail, ONE root-cause `/done` note
+  (`the mic host was unreachable …`) that names ssh's own reason and adds that
+  the Mac may be asleep; never a bare `code 255`.
 - recorder dies mid-dictation → phase `ended`, panel/log say why, the transcript
   is kept, and a `turn_end` notification tells the operator to run `/done`.
 - stop command fails → surfaced in the `/done` result (which is returned with

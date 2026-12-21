@@ -410,9 +410,20 @@ mic host cannot be reached, `/listen` starts (the ssh has not failed yet) and
 
 ```
 ✗ the mic host was unreachable, so dictation never started and there was nothing to stop.
-  ssh: connect to host <mic-host> port 22: Connection timed out.
-  Check that the mic machine is awake, on the same network, and has Remote Login enabled.
+  The mic host did not answer (ssh: connect to host <mic-host> port 22: Connection timed out).
+  The Mac may be asleep — wake it and run /listen again (or leave it plugged in / turn off sleep).
+  Check that it is on the same network and has Remote Login enabled.
 ```
+
+Before that line is produced, a shape-B connect failure is retried: ssh exiting
+`255` with transport stderr (`Connection timed out`, `Operation timed out`,
+`Connection refused`, `No route to host`, `Network is unreachable`, `Connection
+reset`) and nothing captured yet gets up to **3 connect attempts** ~2.5 s apart,
+in phase `recording`, shown as `🎙 connecting` / `connecting (attempt N/3)`.
+Only the connect is bounded — a live recording is never retried — and the
+reporter above runs once, after the last attempt, never once per attempt.
+`/done` while a retry is pending cancels it and reports the same dead link
+immediately. Auth and host-key failures are not retried.
 
 It does **not** say "the recorder produced no speech" (nothing could be heard)
 and it does not say "the last words may be missing" (there were none). Two exit

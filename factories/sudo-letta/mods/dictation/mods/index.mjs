@@ -84,6 +84,11 @@ const timings = {
   killGraceMs: 1500,
   injectGapMs: 60,
   listenGraceMs: 250,
+  // ssh-shape connect retries. These bound only the ssh CONNECT attempt (a
+  // recorder that exited 255 before producing anything), never a live
+  // recording: once audio is flowing there is no retry timer and no limit.
+  connectAttempts: 3,
+  connectRetryDelayMs: 2500,
 };
 
 // The TUI's input parser (Ink, patched) turns a bracketed paste into one
@@ -112,6 +117,26 @@ const SSH_OPTS = [
 
 const SETUP_HINT =
   "set DICTATION_CMD (a shell command that runs your recorder) — see the dictation setup skill";
+
+// ssh's own exit code for "I never got a session" (bad host, timeout, refused,
+// auth failure). It says nothing about the stop command on the far end — the
+// far end was never reached.
+const SSH_EXIT_NO_SESSION = 255;
+
+// What a failed ssh connect usually means to the person holding the laptop.
+const ASLEEP_HINT =
+  "The Mac may be asleep — wake it and run /listen again (or leave it plugged in / turn off sleep).";
+
+// A transient connect failure worth retrying in the ssh shape: the host is not
+// answering (asleep / sshd briefly down / wifi blip). Auth and host-key errors
+// are deliberately NOT in this list — retrying them cannot help.
+function isSshConnectFailure(reason) {
+  const text = String(reason || "");
+  if (!/^ssh: /m.test(text)) return false;
+  return /(Connection timed out|Operation timed out|Connection refused|No route to host|Network is unreachable|Connection reset)/i.test(
+    text,
+  );
+}
 
 // ---------------------------------------------------------------------------
 // configuration
@@ -169,6 +194,9 @@ function readConfig(env = process.env) {
     stop,
     display,
     configured: Boolean(listen),
+    // Shape B (ssh) may retry a connect failure; shape A keeps its exact
+    // existing semantics (a dead DICTATION_CMD is reported immediately).
+    retryConnect: Boolean(!cmd && host && remoteCmd && listen),
     hygiene: unsafe
       ? "DICTATION_CMD uses StrictHostKeyChecking=no. Use " +
         "StrictHostKeyChecking=accept-new (plus BatchMode=yes, ConnectTimeout, " +
@@ -199,6 +227,9 @@ function newSession(config) {
     config,
     child: null,
     stopChild: null,
+    attempt: 0,
+    retrying: false,
+    retryTimer: null,
     partial: "",
     segments: [],
     log: [],
@@ -260,6 +291,18 @@ function waitEvent(s, ms) {
 function clearTimers(s) {
   for (const timer of s.timers) clearTimeout(timer);
   s.timers.clear();
+  s.retryTimer = null;
+  s.retrying = false;
+}
+
+function cancelRetry(s) {
+  if (!s) return;
+  if (s.retryTimer) {
+    clearTimeout(s.retryTimer);
+    s.timers.delete(s.retryTimer);
+    s.retryTimer = null;
+  }
+  s.retrying = false;
 }
 
 function isAlive(child) {
@@ -378,8 +421,15 @@ function transcriptOf(s) {
   return parts.join("\n").trim();
 }
 
-function startRecorder(s, spec) {
+function startRecorder(s, spec, attempt = 1) {
   installExitHook();
+  if (attempt > 1) {
+    // Do not let a previous attempt's ssh complaint masquerade as this live
+    // attempt's state; the new child will set it again if it also fails.
+    s.exited = null;
+    s.lastError = null;
+  }
+  s.attempt = attempt;
   const child = spawn(spec.file, spec.args, {
     stdio: ["pipe", "pipe", "pipe"],
     // Own process group so /done can stop the whole recorder pipeline (see
@@ -431,11 +481,64 @@ function startRecorder(s, spec) {
     // reach the mic box — and ssh's reason ("Connection timed out", "Permission
     // denied (publickey)") is the entire diagnosis. Without it the operator gets
     // a bare number.
-    if (stderrBuffer.trim()) s.lastError = stderrBuffer.trim().slice(-1000);
+    const detail = stderrBuffer.trim();
+    if (detail) s.lastError = detail.slice(-1000);
+
+    // In the ssh shape a sleeping/flapping Mac looks like ssh exit 255 with
+    // "Connection timed out" before a single word was captured. Retry the same
+    // ssh CONNECT a few times instead of dying on the first blip: stay in
+    // phase "recording", show the attempt in the panel, and only report the
+    // failure once the last attempt is spent. Nothing here ever retries a live
+    // recording — this only runs when the child exited and captured nothing.
+    const nothingCaptured =
+      transcriptOf(s).length === 0 && s.segments.length === 0 && !s.partial.trim();
+    const maxAttempts = Math.max(1, Number(timings.connectAttempts) || 1);
+    const canRetry =
+      s.config.retryConnect &&
+      !signal &&
+      code === SSH_EXIT_NO_SESSION &&
+      s.phase === "recording" &&
+      attempt < maxAttempts &&
+      nothingCaptured &&
+      isSshConnectFailure(detail || s.lastError);
+
+    if (canRetry) {
+      const nextAttempt = attempt + 1;
+      s.child = null;
+      s.retrying = true;
+      s.attempt = nextAttempt;
+      note(
+        s,
+        `ssh could not connect (attempt ${attempt}/${maxAttempts}): ${(detail || s.lastError || "")
+          .replace(/\s+/g, " ")
+          .slice(-200)}`,
+      );
+      note(s, `connecting (attempt ${nextAttempt}/${maxAttempts})…`);
+      refreshPanel(s);
+      const timer = setTimeout(() => {
+        s.timers.delete(timer);
+        if (s.retryTimer === timer) s.retryTimer = null;
+        if (!s.retrying || s.phase !== "recording") return;
+        s.retrying = false;
+        try {
+          startRecorder(s, spec, nextAttempt);
+        } catch (error) {
+          s.lastError = error && error.message ? error.message : String(error);
+          note(s, `could not start the recorder: ${s.lastError}`);
+          s.exited = { code: null, signal: null, failed: true };
+          if (s.phase === "recording") s.phase = "ended";
+          emitEvent(s, { kind: "exit", ...s.exited });
+          refreshPanel(s);
+        }
+      }, Math.max(0, Number(timings.connectRetryDelayMs) || 0));
+      s.retryTimer = timer;
+      s.timers.add(timer);
+      return;
+    }
+
     if (s.phase === "recording") {
       // Died on its own: keep the transcript, say so, and leave it for /done.
       s.phase = "ended";
-      const detail = stderrBuffer.trim();
       note(
         s,
         `recorder exited unexpectedly (${signal ? `signal ${signal}` : `code ${code}`})${
@@ -522,11 +625,6 @@ function runStopCommand(s, budgetMs) {
   });
 }
 
-// ssh's own exit code for "I never got a session" (bad host, timeout, refused,
-// auth failure). It says nothing about the stop command on the far end — the
-// far end was never reached.
-const SSH_EXIT_NO_SESSION = 255;
-
 /**
  * Build the /done notes from what the stop command and the recorder actually
  * did. The point is that a teardown failure names its ROOT CAUSE rather than
@@ -566,8 +664,8 @@ function describeStopOutcome(stopResult, first, lastError, exited) {
       text:
         `✗ the mic host was unreachable, so dictation never started and there was nothing to stop` +
         (stop.ok ? "." : ` (the remote stop gave up after ${stop.describe}).`) +
-        (sshReason ? ` ${sshReason}.` : "") +
-        " Check that the mic machine is awake, on the same network, and has Remote Login enabled.",
+        (sshReason ? ` The mic host did not answer (${sshReason}).` : "") +
+        ` ${ASLEEP_HINT} Check that it is on the same network and has Remote Login enabled.`,
     });
     return notes;
   }
@@ -583,7 +681,7 @@ function describeStopOutcome(stopResult, first, lastError, exited) {
   if (recorderNeverConnected && !notes.some((n) => n.fatal)) {
     notes.push({
       fatal: true,
-      text: `✗ the mic link failed, so dictation never started: ${reason}. Check that the mic machine is awake, on the same network, and has Remote Login enabled.`,
+      text: `✗ the mic link failed, so dictation never started: ${reason}. ${ASLEEP_HINT} Check that it is on the same network and has Remote Login enabled.`,
     });
     return notes;
   }
@@ -711,7 +809,9 @@ function panelLines(s, width) {
   const usable = Math.max(20, (width || 80) - 2);
   const label =
     s.phase === "recording"
-      ? "🎙 listening"
+      ? s.retrying
+        ? "🎙 connecting"
+        : "🎙 listening"
       : s.phase === "stopping"
         ? "🎙 stopping"
         : s.phase === "ended"
@@ -888,8 +988,9 @@ export default function activate(letta) {
               closePanel(current);
               clearTimers(current);
               log(`dictation failed: ${config.display} exited immediately: ${detail}`, "warn");
+              const hint = /^ssh: /m.test(String(detail)) ? `\n${ASLEEP_HINT}` : "";
               return output(
-                `The recorder exited immediately (${config.display}): ${detail}`,
+                `The recorder exited immediately (${config.display}): ${detail}${hint}`,
                 false,
               );
             }
@@ -933,6 +1034,16 @@ export default function activate(letta) {
             );
           }
 
+          const wasRetrying = Boolean(current.retrying);
+          if (wasRetrying) {
+            // /done during the pause between ssh connect attempts: cancel the
+            // pending retry (and make sure no old process group lingers)
+            // instead of spawning another ssh after the operator gave up.
+            cancelRetry(current);
+            signalTree(current.child, "SIGTERM");
+            current.child = null;
+          }
+
           const deadline = Date.now() + timings.commandBudgetMs;
           current.phase = "stopping";
           refreshPanel(current);
@@ -943,13 +1054,18 @@ export default function activate(letta) {
           //    instead of "stop timed out" + "code 255" (two symptoms of one
           //    cause the operator then has to interpret).
           let stopResult = null;
-          if (current.config.stop) {
+          if (!wasRetrying && current.config.stop) {
             stopResult = await runStopCommand(
               current,
               Math.min(timings.stopCmdBudgetMs, Math.max(1000, remaining(deadline) - 5000)),
             );
             stopResult.file = current.config.stop.file;
-          } else if (current.child && current.child.stdin && current.child.stdin.writable) {
+          } else if (
+            !wasRetrying &&
+            current.child &&
+            current.child.stdin &&
+            current.child.stdin.writable
+          ) {
             try {
               current.child.stdin.write("stop\n");
               current.child.stdin.end();
@@ -966,7 +1082,11 @@ export default function activate(letta) {
           //    so the last utterance is never truncated. If the recorder is
           //    already gone, there is nothing to wait for.
           let first;
-          if (current.phase === "ended") {
+          if (wasRetrying) {
+            // The failed attempt already exited 255; report that instead of
+            // waiting out the done timeout for a child that is not running.
+            first = { kind: "exit", ...(current.exited || { code: SSH_EXIT_NO_SESSION, signal: null }) };
+          } else if (current.phase === "ended") {
             first = { kind: "exit", ...current.exited };
           } else {
             const waitMs = Math.max(1000, Math.min(timings.doneWaitMs, remaining(deadline)));

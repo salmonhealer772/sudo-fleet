@@ -68,6 +68,20 @@ only on first contact and refuses a changed key. `BatchMode=yes` keeps ssh from
 ever prompting for a password (use a key). `ServerAliveInterval` keeps the
 session from being dropped silently mid-dictation.
 
+**A failed ssh connect is retried (shape B only).** A sleeping or briefly
+unreachable Mac looks like ssh exiting `255` with `Connection timed out` on
+stderr before a single word was captured. The mod retries that connect up to
+**3 attempts**, ~2.5 s apart, staying in phase `recording` and showing
+`🎙 connecting` / `connecting (attempt N/3)` in the panel. The retry bounds the
+*connect* only: it runs solely when the child has exited, captured nothing, and
+ssh's stderr names a transport failure (timed out, refused, no route, reset) —
+so a live recording is never retried, truncated, or restarted, and an auth or
+host-key error is reported at once because retrying it cannot help. `/done`
+during the pause cancels the pending attempt and reports the dead link; a
+`stop\n` on stdin still works normally once a connection is up. After the last
+attempt the failure is reported once, as the single root cause described in
+`factories/sudo-letta/docs/dictation-recorder-contract.md` §13.
+
 ### Delivery
 
 | Variable | Meaning |
@@ -159,6 +173,8 @@ and then we ship.
 
 - `0` after `done` — clean. `/done` reports success.
 - `0` without `done` — accepted with a note ("exited without a done line").
+- `255` with ssh connect stderr and nothing captured (shape B) — retried, up to
+  3 attempts total; only reported as a failure once the last attempt is spent.
 - non-zero / killed by signal — reported as a failure, with the tail of stderr.
 
 ### Stopping
@@ -267,10 +283,13 @@ Ships as a first-class repo mod (`factories/sudo-letta/mods/dictation/`) and is
 installed by `factories/sudo-letta/bin/up.sh` from the `COMM_MODS` array:
 
 ```
-"mods/dictation|npm:@letta-ai/dictation@0.1.0"
+"mods/dictation|npm:@letta-ai/dictation@0.1.1"
 ```
 
-Bump `version` here **and** that verify string together.
+Bump `version` here **and** that verify string together. (0.1.1 adds the ssh
+connect retry described above; the `COMM_MODS` verify string in
+`factories/sudo-letta/bin/up.sh` must be bumped to 0.1.1 in the same change or
+the deploy aborts on the version check.)
 
 ## Self-test
 
@@ -281,4 +300,8 @@ node test/selftest.mjs      # from this directory
 Runs the state machine against fake recorders (multi-utterance, silent, crashing,
 ignoring the stop), checks the no-time-limit property, the double-`/listen`
 refusal, the "stop command failed" surfacing, and asserts the exact bytes the
-composer delivery writes. No letta process required.
+composer delivery writes. It also drives a fake `ssh` on `PATH` to cover the
+shape-B connect retry: two 255s then a live session, all attempts failing to
+one root-cause message, and `/done` cancelling a pending retry. No letta process
+required. `__test.setTimings()` shortens the retry delay so the suite stays
+quick (25 checks, ~50 s).

@@ -8,7 +8,7 @@
 
 import assert from "node:assert/strict";
 import { PassThrough } from "node:stream";
-import { mkdtempSync, writeFileSync, rmSync } from "node:fs";
+import { mkdtempSync, writeFileSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -559,6 +559,34 @@ await check("chunkForPaste never exceeds the thresholds on ragged input", () => 
 // teardown failures must name their root cause
 // ---------------------------------------------------------------------------
 
+// A stand-in `ssh` on PATH for the ssh-shape retry tests. The first `failures`
+// invocations exit 255 with ssh's own "Connection timed out" stderr; later
+// invocations run the remote command (the fake recorder) exactly like ssh
+// would. The counter file records how many times ssh was spawned.
+function fakeSsh(failures) {
+  const dir = mkdtempSync(join(tmpdir(), "dictation-selftest-sshbin-"));
+  recorderDirs.push(dir);
+  const counter = join(dir, "count");
+  const path = join(dir, "ssh");
+  writeFileSync(
+    path,
+    `#!/bin/sh
+countfile='${counter}'
+n=$(cat "$countfile" 2>/dev/null || echo 0)
+n=$((n + 1))
+printf '%s\\n' "$n" > "$countfile"
+if [ "$n" -le ${Number(failures)} ]; then
+  echo 'ssh: connect to host 192.168.5.2 port 22: Connection timed out' >&2
+  exit 255
+fi
+for arg in "$@"; do remote="$arg"; done
+exec /bin/sh -c "$remote"
+`,
+    { mode: 0o755 },
+  );
+  return { dir, counter, path };
+}
+
 // A stand-in for `ssh`: the mic host is unreachable, so the stop never reaches
 // it and ssh exits 255 with ssh's own reason on stderr.
 function unreachableStop() {
@@ -572,6 +600,110 @@ function unreachableStop() {
   );
   return path;
 }
+
+await check("ssh connect retries survive a flapping mic host, then /done keeps the text", async () => {
+  clearDictationEnv();
+  const recorder = recorderScript(`
+${emit({ type: "status", message: "mic open after retry" })}
+${emit({ type: "final", text: "retried words" })}
+while read -r line; do
+  if [ "$line" = "stop" ]; then
+    ${emit({ type: "final", text: "second retried words" })}
+    ${emit({ type: "done" })}
+    exit 0
+  fi
+done
+`);
+  const fake = fakeSsh(2);
+  const originalTimings = { ...__test.timings };
+  const oldPath = process.env.PATH;
+  __test.setTimings({ connectAttempts: 3, connectRetryDelayMs: 60 });
+  process.env.PATH = `${fake.dir}:${oldPath}`;
+  process.env.DICTATION_HOST = "dictation-test@192.168.5.2";
+  process.env.DICTATION_REMOTE_CMD = recorder;
+  try {
+    const { letta, commands, panelsOpened } = fakeLetta();
+    activate(letta);
+    const started = await commands.get("listen").run({});
+    assert.equal(started.success, true, "retrying counts as a live session");
+    assert.match(started.output, /Listening via ssh/);
+    await sleep(450);
+    const renders = panelsOpened.at(-1).renders.join("\n");
+    assert.match(renders, /connecting \(attempt 2\/3\)/, "panel shows the retry attempt");
+    const done = await commands.get("done").run({});
+    assert.equal(done.success, true);
+    assert.match(done.output, /retried words/);
+    assert.match(done.output, /second retried words/, "stdin stop still works after retry");
+    assert.equal(readFileSync(fake.counter, "utf8").trim(), "3");
+  } finally {
+    process.env.PATH = oldPath;
+    __test.setTimings(originalTimings);
+    clearDictationEnv();
+  }
+});
+
+await check("all ssh connect attempts fail -> ONE root-cause unreachable message, not N", async () => {
+  clearDictationEnv();
+  const recorder = recorderScript(`exit 0`);
+  const fake = fakeSsh(999);
+  const originalTimings = { ...__test.timings };
+  const oldPath = process.env.PATH;
+  __test.setTimings({ connectAttempts: 3, connectRetryDelayMs: 150 });
+  process.env.PATH = `${fake.dir}:${oldPath}`;
+  process.env.DICTATION_HOST = "dictation-test@192.168.5.2";
+  process.env.DICTATION_REMOTE_CMD = recorder;
+  try {
+    const { letta, commands } = fakeLetta();
+    activate(letta);
+    const started = await commands.get("listen").run({});
+    assert.equal(started.success, true, "still retrying when /listen returns");
+    await sleep(600);
+    const done = await commands.get("done").run({});
+    assert.equal(done.success, false);
+    const hits = (done.output.match(/mic host was unreachable/g) || []).length;
+    assert.equal(hits, 1, "exactly one root-cause note, not one per attempt");
+    assert.match(done.output, /The mic host did not answer \(ssh: connect to host 192\.168\.5\.2/);
+    assert.match(done.output, /may be asleep/);
+    assert.doesNotMatch(done.output, /code 255/);
+    assert.equal(readFileSync(fake.counter, "utf8").trim(), "3", "all 3 attempts ran");
+  } finally {
+    process.env.PATH = oldPath;
+    __test.setTimings(originalTimings);
+    clearDictationEnv();
+  }
+});
+
+await check("/done during a connect retry cancels cleanly and reports the dead link", async () => {
+  clearDictationEnv();
+  const recorder = recorderScript(`exit 0`);
+  const fake = fakeSsh(999);
+  const originalTimings = { ...__test.timings };
+  const oldPath = process.env.PATH;
+  __test.setTimings({ connectAttempts: 3, connectRetryDelayMs: 500 });
+  process.env.PATH = `${fake.dir}:${oldPath}`;
+  process.env.DICTATION_HOST = "dictation-test@192.168.5.2";
+  process.env.DICTATION_REMOTE_CMD = recorder;
+  try {
+    const { letta, commands } = fakeLetta();
+    activate(letta);
+    const started = await commands.get("listen").run({});
+    assert.equal(started.success, true);
+    const t0 = Date.now();
+    const done = await commands.get("done").run({});
+    const elapsed = Date.now() - t0;
+    assert.ok(elapsed < 1000, `cancelled promptly (${elapsed}ms, no 20s wait)`);
+    assert.equal(done.success, false);
+    assert.match(done.output, /mic host was unreachable|mic link failed/i);
+    assert.match(done.output, /ssh: /);
+    assert.match(done.output, /may be asleep/);
+    await sleep(700);
+    assert.equal(readFileSync(fake.counter, "utf8").trim(), "1", "no retry spawned after /done");
+  } finally {
+    process.env.PATH = oldPath;
+    __test.setTimings(originalTimings);
+    clearDictationEnv();
+  }
+});
 
 await check("an unreachable mic host is ONE root-cause note, not 'timed out' + 'code 255'", async () => {
   clearDictationEnv();
