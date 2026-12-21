@@ -46,12 +46,12 @@ kubectl exec <pod> -- bash -c 'HOME=/home/node node /usr/local/lib/node_modules/
 Expect:
 
 ```
-enabled  npm:@letta-ai/dictation@0.1.0    commands, events.turns, ui.panels
+enabled  npm:@letta-ai/dictation@0.1.1    commands, events.turns, ui.panels
 ```
 
 - **absent** → the deploy's mod install did not run or failed; run the deploy
   (`bin/up.sh`) and read its output. Do not hand-install a different version:
-  `up.sh` verifies `npm:@letta-ai/dictation@0.1.0` and aborts the deploy on a
+  `up.sh` verifies `npm:@letta-ai/dictation@0.1.1` and aborts the deploy on a
   mismatch.
 - **disabled** → re-enable it and restart the CLI process.
 
@@ -216,7 +216,7 @@ Use `DICTATION_COMPOSER=output` to make that explicit everywhere.
 - **Never** hardcode a host, user, key path, or ASR URL into
   `mods/dictation/mods/index.mjs` — that is what the env vars are for.
 - Bump `mods/dictation/package.json` **and** the `COMM_MODS` verify string in
-  `bin/up.sh` (`"mods/dictation|npm:@letta-ai/dictation@0.1.0"`) together, or
+  `bin/up.sh` (`"mods/dictation|npm:@letta-ai/dictation@0.1.1"`) together, or
   deploys either skip the install or abort.
 - `DICTATION_SSH_KEY` and any token are secrets: never echo them, never commit
   them, and keep them out of recorder stderr (stderr is quoted to the operator
