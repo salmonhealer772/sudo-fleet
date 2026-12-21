@@ -329,6 +329,118 @@ if [[ -n "${GLIMOR_DIR:-}" ]]; then
           type: Directory"
 fi
 
+# ── Dictation ssh key (durable in the per-deployment Secret) ────────────────
+# The key the dictation mod's `-i` names has to exist INSIDE the pod on every
+# start — including a fresh pod after a crash or node reboot. A post-start
+# `kubectl cp` alone lost it on every pod recreation, so /listen failed with
+# "exited immediately". Now the key's bytes are base64'd into the per-deployment
+# Secret (key: dictation-ssh-key) and an initContainer (root, mounts the data
+# PVC at /home/node/.letta like seed-glimor) writes the file at
+# DICTATION_SSH_KEY before the agent container starts. The kubectl-cp below
+# stays as a backstop for a DICTATION_SSH_KEY path outside the PVC mount.
+#
+# Both variables are optional:
+#   DICTATION_SSH_KEY      pod path where the mod's `-i` will look
+#   DICTATION_SSH_KEY_SRC  host path of the private key file
+# No readable source (or no pod path) -> omit the Secret key and initContainer
+# entirely, so a deployment without dictation generates the same manifest.
+_dkey_dst=$(grep '^DICTATION_SSH_KEY=' "$ENV_FILE" 2>/dev/null | cut -d'=' -f2- | head -1 || true)
+_dkey_src=$(grep '^DICTATION_SSH_KEY_SRC=' "$ENV_FILE" 2>/dev/null | cut -d'=' -f2- | head -1 || true)
+_dictation_host=$(grep '^DICTATION_HOST=' "$ENV_FILE" 2>/dev/null | cut -d'=' -f2- | head -1 || true)
+# `~` in SRC means the user running this deploy (the key is on this host); `~`
+# in DST means the pod's HOME, which the manifest above pins to /home/node.
+[[ "$_dkey_src" == '~/'* ]] && _dkey_src="$HOME/${_dkey_src#'~/'}"
+[[ "$_dkey_dst" == '~/'* ]] && _dkey_dst="/home/node/${_dkey_dst#'~/'}"
+
+# Conventional fallback discovery: only when ssh dictation is configured and no
+# explicit source was named. Looks in repo/fleet keys dirs, then ~/.ssh.
+if [[ -n "${_dictation_host//[[:space:]]/}" && -z "${_dkey_src//[[:space:]]/}" ]]; then
+  for _cand in "$REPO_DIR/keys/dictation_id_ed25519" "$FLEET_DIR/keys/dictation_id_ed25519" \
+               "$HOME/.ssh/id_ed25519" "$HOME/.ssh/id_rsa"; do
+    if [[ -f "$_cand" && -r "$_cand" ]]; then
+      _dkey_src="$_cand"
+      echo "→ dictation: DICTATION_SSH_KEY_SRC unset — using conventional host key $_dkey_src (set DICTATION_SSH_KEY_SRC to pin it)" >&2
+      break
+    fi
+  done
+  unset _cand
+fi
+
+DKEY_DATA_LINE=""
+DKEY_INITCONTAINER_ENTRY=""
+_dkey_ok=0
+if [[ -n "${_dkey_src//[[:space:]]/}" && -f "$_dkey_src" && -r "$_dkey_src" ]]; then
+  _dkey_ok=1
+fi
+if [[ -n "${_dkey_src//[[:space:]]/}" && -z "${_dkey_dst//[[:space:]]/}" ]]; then
+  echo "⚠ DICTATION_SSH_KEY_SRC is set but DICTATION_SSH_KEY is not — there is no pod path to install the key at, so ssh dictation will fail publickey" >&2
+elif [[ -n "${_dkey_src//[[:space:]]/}" && "$_dkey_ok" -eq 0 ]]; then
+  echo "⚠ DICTATION_SSH_KEY_SRC does not name a readable file on this host — dictation ssh key NOT installed; /listen will report the failure instead of running keyless" >&2
+fi
+
+if [[ "$_dkey_ok" -eq 1 && -n "${_dkey_dst//[[:space:]]/}" ]]; then
+  _dkey_b64="$(base64 -w0 < "$_dkey_src")"
+  if [[ -n "$_dkey_b64" ]]; then
+    DKEY_DATA_LINE="  dictation-ssh-key: ${_dkey_b64}"$'\n'
+    _dkey_dst_esc=${_dkey_dst//\'/\'\'}
+    DKEY_INITCONTAINER_ENTRY="      - name: install-dictation-key
+        image: sudo-letta:latest
+        imagePullPolicy: IfNotPresent
+        securityContext:
+          runAsUser: 0
+        env:
+        - name: DICTATION_KEY_B64
+          valueFrom:
+            secretKeyRef:
+              name: ${DEPLOY}-api-key
+              key: dictation-ssh-key
+        - name: DICTATION_KEY_PATH
+          value: '${_dkey_dst_esc}'
+        command:
+        - sh
+        - -c
+        - |
+          set -e
+          [ -n \"\$DICTATION_KEY_B64\" ] || exit 0
+          d=\$(dirname \"\$DICTATION_KEY_PATH\")
+          mkdir -p \"\$d\"
+          chmod 700 \"\$d\"
+          printf '%s' \"\$DICTATION_KEY_B64\" | base64 -d > \"\$DICTATION_KEY_PATH.new\"
+          chmod 600 \"\$DICTATION_KEY_PATH.new\"
+          chown -R node:node \"\$d\"
+          mv \"\$DICTATION_KEY_PATH.new\" \"\$DICTATION_KEY_PATH\"
+          echo dictation-key-installed
+        volumeMounts:
+        - name: data
+          mountPath: /home/node/.letta"
+    if [[ "$_dkey_dst" != /home/node/.letta/* ]]; then
+      echo "⚠ DICTATION_SSH_KEY ($_dkey_dst) is outside /home/node/.letta — the initContainer can only persist it under the PVC; the kubectl cp backstop installs it after the pod starts" >&2
+    fi
+  fi
+fi
+unset _dkey_b64 _dkey_dst_esc
+
+# Loud warning: ssh dictation is configured but no usable key will reach the pod.
+if [[ -n "${_dictation_host//[[:space:]]/}" ]] && [[ "$_dkey_ok" -eq 0 || -z "${_dkey_dst//[[:space:]]/}" ]]; then
+  echo "" >&2
+  echo "!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!" >&2
+  echo "!!  DICTATION_HOST IS SET BUT NO DICTATION SSH KEY WILL BE IN THE POD" >&2
+  echo "!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!" >&2
+  echo "  ssh dictation is configured for ${_dictation_host} but no usable key" >&2
+  echo "  material was found at deploy time: /listen will fail with publickey." >&2
+  echo "  Set DICTATION_SSH_KEY (pod path) AND DICTATION_SSH_KEY_SRC (readable" >&2
+  echo "  host key file) in $ENV_FILE, then re-run this deploy." >&2
+fi
+
+INITCONTAINERS_BLOCK="$SEED_INITCONTAINERS"
+if [[ -n "$DKEY_INITCONTAINER_ENTRY" ]]; then
+  if [[ -n "$INITCONTAINERS_BLOCK" ]]; then
+    INITCONTAINERS_BLOCK+=$'\n'"$DKEY_INITCONTAINER_ENTRY"
+  else
+    INITCONTAINERS_BLOCK="      initContainers:"$'\n'"$DKEY_INITCONTAINER_ENTRY"
+  fi
+fi
+
 # Optional hostPath workspace (prompt bank + artifacts dir), mounted
 # read-write into the pod. Used by computer-bot: the agent reads prompts from
 # <workspace>/prompts and writes dated artifacts to <workspace>/artifacts on
@@ -358,7 +470,7 @@ metadata:
 type: Opaque
 data:
   api-key: $(printf '%s' "${API_KEY}" | base64 -w0)
-${HCLOUD_DATA_LINE}---
+${HCLOUD_DATA_LINE}${DKEY_DATA_LINE}---
 apiVersion: v1
 kind: PersistentVolumeClaim
 metadata:
@@ -407,7 +519,7 @@ $POD_SECURITY_CONTEXT
       - ip: "127.0.0.1"
         hostnames:
         - "$NODE_HOSTNAME"
-$SEED_INITCONTAINERS
+$INITCONTAINERS_BLOCK
       containers:
       - name: sudo-letta
         image: sudo-letta:latest
@@ -1030,39 +1142,13 @@ PYEOF' || true
     echo "⚠ no MemFS memory dir found (agent not created yet) — comm skills will land on the next deploy or the first --from-glimor fork" >&2
   fi
 
-  # Optional dictation ssh key: put the key the mod's `-i` will name INSIDE the pod.
-  # Without this every deploy needs a human to `kubectl cp` a private key into the
-  # agent, which is why dictation "works" only on agents someone hand-fixed and
-  # dies on every fresh deploy or recreated pod ("exited immediately").
-  #
-  # Two independent variables, both optional:
-  #   DICTATION_SSH_KEY      the path INSIDE the pod (what the mod passes to -i)
-  #   DICTATION_SSH_KEY_SRC  the path on THIS host holding the private key
-  # When only the first is set the deploy behaves exactly as before (it assumes a
-  # human put the file there). When both are set and the host file exists, it is
-  # copied in with mode 600 inside a mode-700 directory, owned by the agent user.
-  #
-  # The key is a SECRET: this function never echoes its contents, never writes it
-  # anywhere inside the repo, and the generated Deployment never contains it (the
-  # copy happens after the pod exists, into the pod's own volume).
-  # DICTATION_SSH_KEY_SRC is a HOST path, so it is read from .env here and is
-  # never added to the Deployment env (the pod has no use for it).
-  _dkey_src=$(grep '^DICTATION_SSH_KEY_SRC=' "$ENV_FILE" 2>/dev/null | cut -d'=' -f2- | head -1 || true)
-  _dkey_dst=$(grep '^DICTATION_SSH_KEY=' "$ENV_FILE" 2>/dev/null | cut -d'=' -f2- | head -1 || true)
-  # `~` in SRC means the user running this deploy (the key is on this host); `~`
-  # in DST means the pod's HOME, which the manifest above pins to /home/node.
-  [[ "$_dkey_src" == '~/'* ]] && _dkey_src="$HOME/${_dkey_src#'~/'}"
-  [[ "$_dkey_dst" == '~/'* ]] && _dkey_dst="/home/node/${_dkey_dst#'~/'}"
-  if [[ -n "$_dkey_src" && -z "$_dkey_dst" ]]; then
-    echo "⚠ DICTATION_SSH_KEY_SRC is set but DICTATION_SSH_KEY is not — there is no pod path to install the key at, so ssh dictation will fail publickey" >&2
-  elif [[ -n "$_dkey_src" && ! -f "$_dkey_src" ]]; then
-    echo "⚠ DICTATION_SSH_KEY_SRC does not name a readable file on this host — dictation ssh key NOT installed; /listen will report the failure instead of running keyless" >&2
-  elif [[ -n "$_dkey_dst" && -n "$_dkey_src" ]]; then
+  # Dictation ssh key backstop. The initContainer above is the durable path (the
+  # key lives in the Secret and is written before the agent container starts);
+  # this post-start copy stays for a DICTATION_SSH_KEY path outside the PVC
+  # mount and as an idempotent verification. `stat` only: the key's CONTENT is
+  # never read back out of the pod or echoed.
+  if [[ "${_dkey_ok:-0}" -eq 1 && -n "${_dkey_dst:-}" ]]; then
     _dkey_dir="$(dirname "${_dkey_dst}")"
-    # Idempotent: a key already in the pod with the right owner and mode is
-    # reused, never re-copied — a redeploy must not rewrite a secret that is
-    # already correct (and a recreated pod gets the same bytes from the host
-    # anyway). `stat` only: the key's CONTENT is never read back out of the pod.
     _dkey_now=$(kubectl exec "${POD}" -- sh -c "stat -c '%a %U' '${_dkey_dst}' 2>/dev/null" 2>/dev/null || true)
     if [[ "$_dkey_now" == "600 node" ]]; then
       kubectl exec "${POD}" -- sh -c "mkdir -p '${_dkey_dir}' && chmod 700 '${_dkey_dir}'" 2>/dev/null || true
@@ -1083,7 +1169,7 @@ PYEOF' || true
     fi
     unset _dkey_now _dkey_dir
   fi
-  unset _dkey_src _dkey_dst
+  unset _dkey_src _dkey_dst _dkey_ok _dictation_host
 
   # Fleet-comm awareness: the shared persona snippet, applied as a
   # factory-managed block (fixed BEGIN/END markers) to the agent's
