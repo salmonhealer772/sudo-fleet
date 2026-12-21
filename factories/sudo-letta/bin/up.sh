@@ -406,7 +406,7 @@ if [[ "$_dkey_ok" -eq 1 && -n "${_dkey_dst//[[:space:]]/}" ]]; then
         securityContext:
           runAsUser: 0
         env:
-        - name: DICTATION_KEY_B64
+        - name: DICTATION_KEY_PEM
           valueFrom:
             secretKeyRef:
               name: ${DEPLOY}-api-key
@@ -418,11 +418,11 @@ if [[ "$_dkey_ok" -eq 1 && -n "${_dkey_dst//[[:space:]]/}" ]]; then
         - -c
         - |
           set -e
-          [ -n \"\$DICTATION_KEY_B64\" ] || exit 0
+          [ -n \"\$DICTATION_KEY_PEM\" ] || exit 0
           d=\$(dirname \"\$DICTATION_KEY_PATH\")
           mkdir -p \"\$d\"
           chmod 700 \"\$d\"
-          printf '%s' \"\$DICTATION_KEY_B64\" | base64 -d > \"\$DICTATION_KEY_PATH.new\"
+          printf '%s' \"\$DICTATION_KEY_PEM\" > \"\$DICTATION_KEY_PATH.new\"
           chmod 600 \"\$DICTATION_KEY_PATH.new\"
           chown -R node:node \"\$d\"
           mv \"\$DICTATION_KEY_PATH.new\" \"\$DICTATION_KEY_PATH\"
@@ -783,10 +783,20 @@ echo "✓ $DEPLOY deployed"
 
 # ── Wait for pod and configure Letta ──
 echo "→ Waiting for pod to be ready..."
-kubectl wait --for=condition=ready pod -l agent=$NAME --timeout=60s 2>/dev/null || true
+# Recreate strategy: right after apply the OLD pod is still terminating and
+# still matches the agent label, so waiting on pod-ready returns instantly and
+# the POD lookup below resolves a dead pod. Wait for the rollout to settle,
+# then select the new RUNNING pod only.
+kubectl rollout status deployment/$DEPLOY --timeout=180s >/dev/null 2>&1 || true
 
 echo "→ Configuring Letta provider..."
-POD=$(kubectl get pods -l agent=$NAME -o jsonpath='{.items[0].metadata.name}' 2>/dev/null)
+POD=""
+for _i in $(seq 1 30); do
+  POD=$(kubectl get pods -l agent=$NAME --field-selector=status.phase=Running -o jsonpath='{.items[0].metadata.name}' 2>/dev/null || true)
+  [[ -n "$POD" ]] && break
+  sleep 2
+done
+unset _i
 if [[ -n "$POD" ]]; then
   # ── Provider + model wiring (custom OpenAI-compatible endpoints) ──────────
   # `letta connect` only accepts the CLI's OWN provider names. A custom
