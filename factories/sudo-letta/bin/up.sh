@@ -1074,7 +1074,7 @@ PYEOF' || true
     "mods/google-workspace|npm:@letta-ai/google-workspace@0.1.0"
     "mods/regulations-mcp|npm:@letta-ai/regulations-mcp@0.1.0"
     "mods/statutes-mcp|npm:@letta-ai/statutes-mcp@0.1.0"
-    "mods/dictation|npm:@letta-ai/dictation@0.1.0"
+    "mods/dictation|npm:@letta-ai/dictation@0.1.1"
     "mods/aidancohen-calendar|npm:@letta-ai/aidancohen-calendar@0.1.0"
   )
 
