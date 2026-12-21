@@ -245,8 +245,8 @@ Two carriers, and the split is not uniform across the factories.
 | Hermes | `SUDO_PASSWORD`, `HERMES_YOLO_MODE`, `API_SERVER_HOST`, `API_SERVER_PORT`, `MCP_PORT`, `AGENT_NAME`, `REDIS_URL` | **literal `value:` in the Deployment** |
 | Letta | `API_KEY`, `LETTA_API_KEY` | `secretKeyRef` → Secret `<deploy>-api-key` |
 | Letta | `HCLOUD_TOKEN` | `secretKeyRef`, key `hcloud-token`; omitted entirely when unset |
-| Letta | `LLM_PROVIDER`, `LLM_BASE_URL`, `LETTA_MODEL`, `EXA_`/`TAVILY_`/`PARALLEL_`/`PERPLEXITY_API_KEY` (when set), `DICTATION_*` (when set, single-quoted), `USER`, `HOME`, `LETTA_HOME`, `MCP_PORT` | **literal `value:` in the Deployment** |
-| Letta | `DICTATION_SSH_KEY_SRC` | **never** in the Deployment — a host path. `bin/up.sh` reads it from `.env` and copies that key into the pod at `DICTATION_SSH_KEY` |
+| Letta | `LLM_PROVIDER`, `LLM_BASE_URL`, `LETTA_MODEL`, `EXA_`/`TAVILY_`/`PARALLEL_`/`PERPLEXITY_API_KEY` (when set), `DICTATION_*` (when set, `.env` quote-stripped, single-quoted), `USER`, `HOME`, `LETTA_HOME`, `MCP_PORT` | **literal `value:` in the Deployment** |
+| Letta | `DICTATION_SSH_KEY_SRC` | **never** in the Deployment — a host path. `bin/up.sh` reads it from `.env`, base64's the key into Secret `<deploy>-api-key` key `dictation-ssh-key` (omitted when unset/unreadable), and an `install-dictation-key` initContainer writes it at `DICTATION_SSH_KEY` before the agent starts; a post-start `kubectl cp` backstop covers paths outside the PVC mount |
 
 Values come from the fleet `.env` (mode 600, gitignored); the generated manifest lands in
 `factories/<factory>/deployments/<name>.yaml` (also gitignored). No secret is committed, no value is reproduced

@@ -38,8 +38,10 @@ ssh mac 'chmod +x ~/ears/stream.py ~/ears/stop.sh'
 Point a deployment at it with the ssh shape (`DICTATION_HOST`,
 `DICTATION_REMOTE_CMD`, `DICTATION_REMOTE_STOP_CMD`, `DICTATION_SSH_KEY`) in the
 factory's `.sudo-letta/.env`, and make sure the key named by `DICTATION_SSH_KEY`
-reaches the pod — `bin/up.sh` copies it there when `DICTATION_SSH_KEY_SRC` is
-set. The full procedure is `../../skills/dictation-setup/SKILL.md`.
+reaches the pod — with `DICTATION_SSH_KEY_SRC` set, `bin/up.sh` stores it in the
+deploy Secret and an initContainer installs it on every pod start (plus the
+`kubectl cp` backstop). The full procedure is
+`../../skills/dictation-setup/SKILL.md`.
 
 ## Health check
 

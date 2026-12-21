@@ -115,13 +115,27 @@ DICTATION_SSH_KEY_SRC='/root/keys/mac_id_ed25519'   # HOST path, see below
 
 `DICTATION_SSH_KEY` is a path **inside the pod**; a host path means nothing
 there. `DICTATION_SSH_KEY_SRC` is the host file that actually holds the private
-key — when both are set, `bin/up.sh` copies the key into the pod at
-`DICTATION_SSH_KEY` (mode 600, owned by `node`, in a mode-700 directory) after
-the pod starts. Without it, every fresh deploy or recreated pod comes up with no
-key and `/listen` fails with "exited immediately".
+key — when both are set, `bin/up.sh` base64's the key into the per-deployment
+Secret (`<deploy>-api-key`, key `dictation-ssh-key`) and an
+`install-dictation-key` initContainer writes it to `DICTATION_SSH_KEY` (dir
+mode 700, file mode 600, owner `node:node`) **before** the agent container
+starts. A pod recreation therefore gets the key again instead of losing it; a
+post-start `kubectl cp` remains as a backstop for a key path outside the
+`/home/node/.letta` PVC mount. If `DICTATION_HOST` is set but no usable key
+material is found at deploy time, `bin/up.sh` prints a loud warning — ssh
+dictation would fail `publickey`. Values in `.env` may be wrapped in one layer
+of matching single or double quotes; `bin/up.sh` strips that layer before
+writing the manifest (YAML emission is still single-quoted).
+
+When `DICTATION_SSH_KEY_SRC` is unset but `DICTATION_HOST` is set, `bin/up.sh`
+looks for a conventional host key at
+`factories/sudo-letta/keys/dictation_id_ed25519`,
+`<fleet>/keys/dictation_id_ed25519`, `~/.ssh/id_ed25519`, then `~/.ssh/id_rsa`,
+and prints which one it used. Set `DICTATION_SSH_KEY_SRC` explicitly to pin it.
 
 `DICTATION_SSH_KEY_SRC` is deliberately **not** emitted into the Deployment:
-the pod has no use for a host path, and the key must never appear in a manifest.
+the pod has no use for a host path, and the key never appears in a manifest
+(the Secret is the only carrier).
 
 **Temporary overrides** (`kubectl set env deploy/<deploy> …`) are fine for a
 quick experiment and are **lost on the next deploy** — do not use them for a
