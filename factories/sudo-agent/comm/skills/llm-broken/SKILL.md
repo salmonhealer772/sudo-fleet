@@ -74,6 +74,33 @@ Model is not available on this backend: anthropic/claude-sonnet-5-5
 
 The handle is real upstream but NOT in this backend's bundled catalog → the gate refuses it, mutates nothing. `letta model list` is the authority on what this backend will serve. This is a *model-switch* problem, not a fault — go to `switch-agent-model`.
 
+## 6. A LOCAL ollama backend: the context window is not what the agent thinks
+
+If the "model" is an ollama server (a host-level ollama on the same box, e.g.
+huihui-hermes on fabian), the window is set by **the ollama process**, not by the
+agent's config:
+
+- Check what is actually loaded: `curl -s localhost:11434/api/ps` → `context_length`.
+  A default ollama serves **32768** no matter what `ollama_num_ctx: 131072` says in
+  the agent's `config.yaml` — the agent sends `num_ctx` via `extra_body`, which
+  Ollama's `/v1/chat/completions` **ignores** (only the native `/api/chat` honours
+  `options.num_ctx`).
+- Symptom: past ~31k tokens Ollama **truncates the prompt from the FRONT** — the
+  system prompt and the only user message vanish → the model raises
+  `No user query found in messages` → HTTP 500 → 3 retries → turn dead. Looks like
+  "breaks on long tasks"; the compressor never fired because its 50% threshold was
+  computed off the agent's assumed 131072.
+- Fix at the source: `OLLAMA_CONTEXT_LENGTH=131072` in an ollama systemd drop-in
+  (`/etc/systemd/system/ollama.service.d/zz-context.conf`), restart ollama, confirm
+  `/api/ps` shows the new `context_length` and the agent's status bar shows
+  `0/131.1K`. A pod restart alone does NOT fix it.
+- Reproduce before fixing: take the dumped request body and replay it — full body →
+  500, body with the huge tool result truncated → 200. That pins it to truncation.
+
+A plugin-induced memory loss (history=0 after a 500) is `agent-broken`: a
+`**kw`-wrapped hook loses its signature to Hermes's introspection. Details in
+[[reference/ollama-hermes-2026-12-22]].
+
 ## What this skill is NOT (the boundary)
 
 - **The agent is not answering at all / never starts its turn / forgot everything / wrong identity** → `agent-broken`.

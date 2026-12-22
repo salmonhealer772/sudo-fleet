@@ -81,6 +81,16 @@ This is the classic broken-persistent-state bug. The one-line diagnosis from the
 
 Signs: `memfs_search` → "No matches"; a recall subagent fails; "what have we been talking about?" → empty.
 
+**A Hermes engineer that forgets *within* a session (history=0 every turn) is a
+different thing — a monkey-patched hook.** A PVC plugin that patches a Hermes hook
+with `def f(agent, **kw)` breaks Hermes's `inspect.signature` introspection: it sees
+`('kw',)` and does `getattr(_LoopState, 'kw')` → `AttributeError` → escapes
+`run_conversation` → CLI sets `conversation_history = []`. Fix: `@functools.wraps(
+handler)` on the wrapper so the real 20-param signature is visible. Look for the
+plugin in `/opt/data/plugins/`; a restart is needed to reload it. Worked example:
+[[reference/ollama-hermes-2026-12-22]]. (The *other* half of the same incident — 500s
+on long prompts from an under-sized local ollama window — is `llm-broken`.)
+
 ## 5. It is answering but on the wrong context / skills
 
 The MemFS is a git repo — if it is dirty or has one squashed commit, a skill/persona edit may not be what the running agent reads.
