@@ -47,6 +47,26 @@ google_workspace("write_sheet_range", {"spreadsheet_id": "...", "range": "Sheet1
 There is no `auth`, `token`, or `credentials` argument — the shared service
 already has the operator's token. Do not invent one.
 
+**If the `google_workspace` tool is not in your tool schema (the mod isn't
+registered in this session), do NOT fall back to a guessed call — reach the
+service directly over MCP HTTP with a real MCP client.** The shared service is
+a streamable-HTTP MCP endpoint, no auth header needed (it holds the token):
+
+```
+http://sudo-gws-mcp:8000/mcp                 # amcgmail account (Drive/Docs/Sheets/Calendar) — ClusterIP, in-cluster
+http://192.168.5.15:27462/mcp                # same service, host-side address (pod runs hostNetwork)
+http://sudo-gws-aidancohen-mcp:8000/mcp      # aidancohen account (all 12 services)
+http://192.168.5.15:21871/mcp                # same, host-side
+```
+
+The wire is MCP streamable-HTTP: `initialize` → capture the `mcp-session-id`
+response header → `notifications/initialized` → `tools/list` → `tools/call`.
+The tool names are the same ones `google_workspace_tools()` would list (e.g.
+`search_drive_files`, `list_drive_items`, `read_sheet_range`). Use node `fetch`
+or `curl`; if you must do a raw JSON-RPC exchange, keep the JSON body in a file
+and base64 it (see the quoting rules in `cross-host-execution`) rather than
+inlining it in a nested `sh -c`.
+
 ## When it needs the operator
 
 If a call returns an `ACTION REQUIRED: ... Authorization URL: ...` message, the

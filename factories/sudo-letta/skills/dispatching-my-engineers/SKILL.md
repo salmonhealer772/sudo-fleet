@@ -15,13 +15,23 @@ The canonical bridge to hand a task to an engineer (verbatim — do not re-deriv
 
 ```
 docker run --rm --privileged --pid=host --net=host -v /:/host alpine:latest sh -c \
-  "nsenter -t 1 -m -u -i -n -p -- env HERMES_STREAM_READ_TIMEOUT=inf HERMES_STREAM_STALE_TIMEOUT=inf HERMES_API_CALL_STALE_TIMEOUT=inf KUBECONFIG=/etc/rancher/k3s/k3s.yaml kubectl exec -i deploy/sudo-sudo-fleet-glm-h1 -- hermes -z '<single-line prompt>'"
+  "nsenter -t 1 -m -u -i -n -p -- env KUBECONFIG=/etc/rancher/k3s/k3s.yaml kubectl exec -i deploy/sudo-sudo-fleet-glm-h1 -- hermes -z '<single-line prompt>'"
 ```
+
+> **⚠ 2026-10-11 — do NOT set the `HERMES_*_TIMEOUT=inf` vars any more.** This skill used to
+> say "all three `HERMES_*` vars always, together". As of Hermes v0.20.4, setting any of
+> `HERMES_STREAM_READ_TIMEOUT` / `HERMES_STREAM_STALE_TIMEOUT` / `HERMES_API_CALL_STALE_TIMEOUT`
+> to `inf` makes EVERY `hermes -z` dispatch fail instantly with `API call failed after 3
+> retries: Connection error` (verified A/B on the same pod: with vars → Connection error,
+> without → ready). The bridge above is the NO-vars form. If a `hermes -z` returns Connection
+> error, re-run the same command with the vars stripped before diagnosing anything else.
+> For a job that might run past the Bash 120s cap, use the Bash tool's own `timeout` parameter
+> (max 600000) or prefer `message_agent` inbox dispatch — not the `inf` vars. Full story:
+> `talk-to-my-engineer` skill → "DO NOT SET THE inf ENV VARS".
 
 Rules, verbatim:
 
-- `inf` disables the timeout. **Never `0`** — `0` is instant timeout.
-- All three `HERMES_*` vars always, together.
+- **No `HERMES_*` timeout vars** — the `inf` env vars now break the bridge (see the warning above).
 - Swap only the `hermes -z '...'` prompt and the `h<N>`. Do not re-derive the bridge.
 - Bare `nsenter -t 1` from inside the pod re-enters the agent's OWN pod, not the host. Use the bridge.
 - The docker socket shows the lima docker daemon, not k3s — other `sudo-*` things there are not siblings.

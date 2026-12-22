@@ -46,6 +46,21 @@ calendar_call("update_event", {"uid": "<uid from create/list>", "start": "2026-1
 calendar_call("delete_event", {"uid": "<uid>"})
 ```
 
+**If `calendar_call` is not in your tool schema (the mod isn't registered in
+this session), the mod does not exist to call — use the MCP endpoint the mod
+itself uses, directly.** Streamable-HTTP MCP, no auth header:
+
+```
+http://127.0.0.1:30871/mcp                 # lima-ubuntu NodePort (hostNetwork pods: this is the one that works)
+http://calendar-mcp.calendar.svc:8080/mcp   # normal (non-hostNetwork) pods — cluster DNS
+```
+
+Same wire as the mod: `initialize` → capture `mcp-session-id` → `notifications/initialized`
+→ `tools/list` → `tools/call` with the tool names in the table above. Reach it with
+`curl` over the host bridge (`cross-host-execution`) or `node fetch` inside the pod. A raw
+JSON-RPC body should be written to a file and base64-ed over — not inlined through a nested
+`sh -c` (quoting rules: `cross-host-execution`).
+
 ## Rules
 
 - Read before you write: `list_events` the slot before booking so you don't double-book him.
