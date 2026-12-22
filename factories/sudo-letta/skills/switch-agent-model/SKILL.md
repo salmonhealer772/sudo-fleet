@@ -1,11 +1,12 @@
 ---
 name: switch-agent-model
-description: Switch the model an agent runs on — for BOTH agent kinds (Hermes engineer and Letta planner). Use when you must change which model/provider a fleet agent uses, check whether a model handle is even available on this backend, or verify (for real) that a switch took effect. Read the whole skill before touching any config: the two kinds store their model in different places, and the #1 silent failure is writing the config but never rolling the pod.
+description: Switch the model an agent runs on — for BOTH agent kinds (Hermes engineer and Letta planner) — and do a fleet-scale provider migration. Use when you must change which model/provider a fleet agent uses ("put X on <model>", "switch everything off OpenAI", "get those agents back on DeepSeek"), check whether a handle is even available on this backend, verify for real that a switch took effect, or chase a fleet that is still billing the old provider. Read the whole skill before touching any config: the two kinds store their model in different places, and the #1 silent failure is writing the config but never rolling the pod.
+version: 1.0.0
 ---
 
 # switch-agent-model
 
-Switching the model an agent runs on is two different procedures depending on the agent KIND, and both have silent-failure modes that look like success. This skill covers the Hermes engineer (`sudo-agent`) path and the Letta planner (`sudo-letta`) path, plus the verification that is actually real.
+Switching the model an agent runs on is two different procedures depending on the agent KIND. A fleet-scale provider migration is a third thing on top (three layers, audit first). This skill covers all of it: the Hermes engineer (`sudo-agent`) path, the Letta planner (`sudo-letta`) path, fleet migration + incident forensics, and the verification that is actually real.
 
 ## Step 0 — determine the agent kind BEFORE you change anything
 
@@ -197,7 +198,145 @@ Always record the prior value so the switch is reversible.
 
 (The sudo-agent factory already keeps timestamped rollback copies of prior configs under `config/rollback-<ts>-<tag>/` when switches are done in bulk — follow that convention if you are switching several agents.)
 
-## Gotchas
+## Fleet-scale provider migration — three layers, audit first
 
+A Letta agent's billed model is **not** decided by its deployment's env alone. Three independent layers each hold a model or a key, and a provider switch only holds when all three agree:
+
+1. **Deployment env** — `LLM_PROVIDER`, `LLM_MODEL`, `LLM_BASE_URL`, and the key (`secretKeyRef` or, badly, an inline `value:`).
+2. **The agent record** — `~/.letta/lc-local-backend/agents/<b64-id>.json` → `model` + `model_settings.provider_type`. This is what a conversation actually bills, and it **survives** an env-level provider change.
+3. **Per-agent secrets** — the key material the pod reads.
+
+Most "it's still charging" incidents live entirely in layer 2 (`openai/gpt-*` handles left inside a pod that already says `provider=deepseek`).
+
+### 1. Pick a known-good reference agent, then prove its key live
+
+Find an existing agent already on the target provider and copy its exact wiring rather than inventing one. Typical good shape: `LLM_PROVIDER=deepseek`, key via `secretKeyRef` on a per-agent secret `sudo-<name>-api-key` with keys `deepseek-api-key` + `llm-api-key`.
+
+Prove the key before wiring anything (never trust that the secret is valid):
+
+```
+curl -s -X POST https://api.deepseek.com/v1/chat/completions \
+  -H "Authorization: Bearer $KEY" -H 'Content-Type: application/json' \
+  -d '{"model":"deepseek-flash","messages":[{"role":"user","content":"ping"}],"max_tokens":5}'
+```
+
+Expect HTTP 200 with a real completion. (Same rule as any "does the key still work" claim — config is not proof.)
+
+### 2. Audit before changing anything
+
+- **Deploy-level:** `kubectl get deploy -o yaml | grep -ci <old-provider>` — expect 0 when clean. Same for `get secrets`, ConfigMaps, and `deploy,statefulset,daemonset,job,cronjob -o yaml`.
+- **Agent-level, per pod (the one that matters):** `kubectl cp` does **not** land reliably into these pods. Base64 a python script, write it *inside* the pod, run it there:
+
+```
+B64=$(base64 -w0 /tmp/count_models.py)
+kubectl exec $POD -c sudo-letta -- sh -c "echo $B64 | base64 -d > /tmp/c.py; python3 /tmp/c.py"
+```
+
+  Script shape: iterate `glob("/home/node/.letta/lc-local-backend/agents/*.json")`, `collections.Counter(json.load(f).get("model"))`, and also print any record whose model starts with the provider you are leaving (with `name` and `id`) so you know what breaks.
+
+- **Conversations** hold their own `model` field; scan those too.
+- **Raw string hits are false positives by default.** A `grep openai` inside `conversations/*/system-prompt.json` is usually memory *prose* ("was fixed by switching openai/cheap → lmstudio/cheap"). Always print surrounding context before calling it a leak.
+
+### 3. Repoint
+
+- **Env:** ensure `LLM_PROVIDER` / `LLM_MODEL` / `LLM_BASE_URL` match the reference agent, key as a `secretKeyRef` (never a literal `value:`).
+- **Agent records:** rewrite `model` for every mismatched record, keeping a `.bak` copy, then `kubectl rollout restart deploy/<name>` (or scale 0 → 1) so the agent reloads it. No restart is needed for the raw file edit itself, but in-memory sessions keep the old handle.
+- **`letta model set` requires a target.** Bare `letta model` errors with "Set AGENT_ID or pass --agent/--conversation"; the pod rarely has `AGENT_ID` set, so pass `--agent agent-local-…` explicitly. Direct record edits are the more reliable path.
+
+### 4. Verify honestly, per pod
+
+- Pods `2/2 Running`, then read `provider=<x>` and the key prefix from **inside** the pod (not from the deployment spec).
+- Re-run the agent-record counter: expect `OLD_PROVIDER_PINNED: 0` on **every** Letta pod, not just the four you meant to touch. Report the pod count scanned.
+- Send one real message through an agent (`talk.sh --name <agent>`, or `letta -p`) and confirm a reply — a running pod is not a working model.
+
+### 5. Close the wallet, not just the cluster
+
+Cluster-side cleanup makes the fleet blind to a key; it does not stop spend from a laptop, another box, or a `.env`. Say plainly which step only the operator can do (revoke at the provider console) and leave that as the single named open door.
+
+## Incident forensics — "the LLM shit the bed"
+
+### "The LLM shit the bed" is usually a DEAD KEY in layer 3, not the model (2026-12-07)
+
+Symptom: turns start failing fleet-wide-ish, and the ask arrives as "the llm shit the bed! put BOTH onto <model>!". The model is often fine. A per-pod `providers/auth.json` can hold a **stale copy of the key** while the cluster's env/secret is current — that pod 401s while its neighbours work, and every layer-1/layer-2 check reads clean.
+
+1. Pull the key **out of the pod's own** `providers/auth.json` and call the provider's `/v1/models` with it. A real `authentication_error` ("Your api key: ****3c46 is invalid") is the diagnosis; a 200 means the key is fine and you look elsewhere.
+2. If dead, get a live key from a known-good pod (env var, print only its **last 6 chars**) and verify it the same way **before** wiring it anywhere.
+3. Write it back into **every** provider entry in `auth.json` (`deepseek` *and* `openai-compatible` both carry copies), then do the model switch as usual.
+4. Then say which other pods could carry the same stale copy — the key is per pod, so one dead key is rarely one pod. Do not sweep without asking; name the exposure and let the operator authorise.
+
+**Writing a key into `auth.json`: don't pipe it.** `kubectl exec -i … sh -c 'cat > /tmp/k.b64'` fed from the outer shell landed an **empty** file (providers ended up with `"key": ""`), and the mistake was only visible by reading the tails back. What works is one `kubectl exec … python3 -c` that loads the JSON, sets `['providers'][<name>]['auth']['key']` for each provider, and dumps it — then read the tails back to prove it.
+
+**The two-kind switch, as executed end-to-end (same session):**
+
+- **Letta half:** `letta model set deepseek/deepseek-flash --agent <id>` inside the pod (`HOME=/home/node`). Read back `"model"`, then send a real `letta -p 'Reply with exactly: flash ok'` turn.
+- **Hermes half:** set `default: "deepseek-flash"` in `config/<name>.yaml` (leave `provider: "deepseek"`), **`chown 10000:10000`** the file after a root `sed -i`, then `kubectl rollout restart deploy/sudo-<name>`. Read back with `hermes status` (Model + Provider), then one live `hermes chat -q '…'` turn.
+- Live turn forms that actually returned a reply: `hermes chat -q "<prompt>"` (NOT `--query-file -` fed from a heredoc — it errors "`--query-file -` is empty"), and `letta -p "<prompt>"` with a `timeout`.
+
+### Model is UP at the provider but every turn 401s — the Featherless route trap (V4 Pro)
+
+Symptom: an agent set to a DeepSeek **V4 Pro** handle answers nothing; every turn returns
+`401 "You must be signed in to access this resource"` (`error_type: local_backend_error`), while
+`deepseek/deepseek-flash` on the same pod, same `auth.json`, works fine. A raw curl to
+`https://api.deepseek.com/v1/chat/completions` with `deepseek-v4-pro` returns **200** — so the key and
+the provider are healthy and "the model is down" is the wrong conclusion. The first user-facing
+question in this class ("is v4 pro down on the deepseek api?") must be answered with that real curl,
+before any config is touched.
+
+**Cause:** the harness's V4 Pro catalog entries are pinned to **`api.featherless.ai`**, and the router
+sends the DeepSeek key there; Featherless rejects it. Flash routes to `api.deepseek.com`.
+
+**Diagnose by watching outbound sockets, not by grepping the bundle.** The dist is minified and
+`grep` finds nothing useful. The pod is privileged, so run a turn (the model must be the target, then a
+real prompt) while a tiny Python process records `connect()` destinations:
+
+```
+kubectl exec deploy/sudo-<name> -c sudo-letta -- python3 - <<'EOF'
+# patch socket.socket.connect to log (ip, port); run the letta turn in a thread; print unique hosts
+EOF
+```
+
+Compare two turns: `deepseek-flash` → `api.deepseek.com:443`; V4 Pro → `api.featherless.ai:443`.
+Hostname is the whole diagnosis. (`tcpdump` is not installed; `/etc/hosts` shows nothing — DNS is the
+Tailscale resolver, so read the resolved address, don't trust the hostname in a request log.)
+
+**Fix — register DeepSeek directly as an OpenAI-compatible provider:**
+
+```
+letta connect openai-compatible --base-url https://api.deepseek.com/v1 --api-key <deepseek key>
+```
+
+That mints `openai-compatible/deepseek-v4-pro` (and `openai-compatible/deepseek-flash`), which bypasses
+the Featherless-pinned catalog entries. Confirm it is in `letta model list`, write it into the agent
+record (`model` = `openai-compatible/deepseek-v4-pro`, `model_settings.provider_type`
+`openai-compatible`), send one real prompt, and confirm the actual reply. That is the verified V4 Pro
+path on this backend.
+
+**Related dead end:** `letta model set deepseek/deepseek-v4-pro` returns "Unknown model" because that
+catalog entry is malformed (`context_window_limit: null`, `reasoning_levels: []`). Models are set by
+editing the agent record JSON directly; don't chase `model set` variants.
+
+## Common Pitfalls
+
+- **A fleet-wide model mutation is never the diagnosis step.** Settle the one named agent first; a
+  bulk repoint "to fix" thousands of records is an unapproved write and corrupts state that has to be
+  undone. If the operator says "the agents on X stay on X", the sweep is already wrong.
+- **Don't over-speculate with counts.** "621 agents" from a record scan vs "87 running pods" from
+  `kubectl get pods` are different populations — report the command's actual output, don't derive a
+  number and then announce it.
+- **Deploy env says `deepseek` while the agents still bill `openai/*`.** Always audit the agent record field, per pod.
+- **Inline `value: sk-…` in deployment specs.** Deleting the secret does not remove the key from the spec, and the factory template regrows it on every deploy. Grep the specs; prefer `secretKeyRef`; patch the template.
+- **A "grep hit" is not a leak.** Distinguish live config from prose in prompts/memory.
+- **`kubectl cp` silently no-ops into these pods.** Push scripts via base64 + `kubectl exec`.
+- **Nested heredoc/quoting into the host `sh -c` breaks.** Base64 the script, write it on the host under a non-colliding name, then run it.
+- **Backgrounded sweeps return empty logs.** Re-run verification in the foreground; a broad `grep -r` over `/var`, `/opt` can hang — scope it with `timeout` and `grep -rIl --binary-files=without-match`.
+- **A "fresh charge must be agent X" guess is usually wrong.** Check conversation-activity mtimes on the PVC before blaming an agent.
+- **Backups can carry the credential.** Delete any pre-scrub copy that still holds a key once the change is confirmed.
+- **Don't quote spend from config.** A normal provider project key often cannot read its own usage; never invent a dollar figure.
 - `letta --info` may print "Pinned agents: (none)" and "Will resume: <id> (not found)" when the pod is missing `LETTA_LOCAL_BACKEND_EXPERIMENTAL=1` — that is a session-resume/pinning issue, not the model. `letta model get/set --agent <id>` with an explicit id works regardless.
 - `letta model set` runs its availability gate up front: an out-of-catalog handle fails fast with "Model is not available on this backend" and mutates nothing — safe to try a candidate handle.
+
+## See Also
+
+- [[reference/agents-ledger.md]] → "the LLM shit the bed = a DEAD per-pod key" (2026-12-07, the ms-glm pair), plus "OpenAI key bleed" and "Where the $1,400 actually came from"
+- [[skills/standing-up-agent-pairs/SKILL.md]] — provider wiring for a brand-new agent
+- [[reference/environment.md]] — the docker-socket host bridge
